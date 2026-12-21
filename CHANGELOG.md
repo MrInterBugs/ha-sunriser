@@ -1,5 +1,68 @@
 # Changelog
 
+## [2.4.0-rc.1] - 2026-12-21
+
+Release candidate for controller firmware 1.008. Firmware 1.006 and 1.007 remain
+supported.
+
+### Added
+
+- Lighting preview (firmware 1.008): actions `sunriser.start_lighting_preview`,
+  which takes a `time`, and `sunriser.cancel_lighting_preview`; the Lighting
+  Preview binary sensor with a `preview_time` attribute; the Lighting Preview
+  Ends At sensor; and a `lighting_preview` state of Operating Mode.
+- Firmware Update Available binary sensor (firmware 1.008), from the
+  controller's own update check. It does not install anything.
+- `clouds_dim` and `clouds_dim_max` attributes of the weather sensors (firmware
+  1.008): dimming by the current cloud, now and at its darkest, in percent.
+- Thunderstorm switch (firmware 1.006+) when a channel uses a weather profile
+  with thunder. It starts and ends a storm and shows whether one is running.
+- Optional `date` for the `get_log` and `get_errors` actions (firmware 1.007+),
+  which keep one file per day since then.
+- SunRiser 10 with firmware 1.008, disabled by default: Firmware Update LED
+  switch, a Warning LED switch per temperature probe, and WiFi MAC Address
+  sensor. The address is redacted in diagnostics.
+
+### Changed
+
+- Home Assistant still makes three requests per poll. The WiFi MAC address needs
+  one more request, made only when its sensor is enabled and until it is known.
+
+### Fixed
+
+- A lighting preview started in the controller's interface was shown as a
+  time-lapse.
+- Weather sensors showed `rain`, and `rain_active` was true, whenever rain was
+  planned for the day. They now follow the rain front that is running. The other
+  attributes keep their names and values; `rain_duration_mins` is the day's plan.
+- A temperature probe that was unplugged, a finished storm and other values the
+  controller stopped reporting kept their last value. They are now cleared.
+- Firmware 1.006 sometimes drops a configuration read without answering, which
+  delayed setup or skipped a refresh. The read is now repeated once.
+- A temperature probe could briefly show 0 degrees after the controller started
+  or found the probe, before its first measurement. That reading is now skipped.
+- Weather event times drifted by the age of the last poll, and were wrong after
+  the controller had run for 49.7 days.
+- `get_log` and `get_errors` failed on firmware 1.007+ on a day without entries.
+  They now return empty content.
+- Malformed values of optional state, weather and configuration fields no longer
+  reach entities. Only the affected value becomes unknown.
+- A timeout during an action is reported as an error message instead of an
+  unhandled exception.
+
+### Upgrade
+
+- Entity IDs, unique IDs, existing actions and attribute names are unchanged. No
+  configuration is needed.
+- Automations triggered by `rain` or `rain_active` now run only during rain.
+- Operating Mode has the additional state `lighting_preview`. Automations that
+  relied on `time_lapse` for a preview need it.
+- Saving any controller setting ends a running preview; this is how the firmware
+  works. See the configuration guide for what else ends one.
+- Tested with mocked responses and with SunRiser 8 and SunRiser 10 firmware
+  simulators of 1.006, 1.007 and 1.008. Not tested on a physical controller. A
+  newer firmware being available was tested with mocked responses only.
+
 ## [2.3.0] - 2026-11-12
 
 ### Changed

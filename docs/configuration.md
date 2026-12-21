@@ -30,14 +30,33 @@ The Day Planner card requests a fresh read-only schedule snapshot on each card r
 | Platform | Created when | Notes |
 |---|---|---|
 | `light` | PWM channel with `pwm#X#onoff = false` (dimmable) | |
-| `switch` | PWM channel with `pwm#X#onoff = true` (on/off only) | Also creates Maintenance Mode and Time Lapse Mode; DST Auto-Track is only created for firmware older than 1.006 |
+| `switch` | PWM channel with `pwm#X#onoff = true` (on/off only) | Also creates Maintenance Mode and Time Lapse Mode; firmware 1.006+ adds Thunderstorm when a channel uses a weather profile with thunder; DST Auto-Track is only created for firmware older than 1.006 |
 | `select` | Every active channel - controls the manager (`none` / `dayplanner` / `weekplanner` / `fixed`); firmware 1.006+ also provides existing weather-profile assignment | Disabled by default; enable in entity settings |
 | `number` | Every active channel - sets the fixed brightness (0-{{ cfg.pwm_max }}) | Disabled by default; enable in entity settings |
-| `sensor` | Uptime, Firmware Version, and Hostname are always created; probes and weather channels are discovered from device data | Uptime is disabled by default; weather states are `clear`, `cloudy`, `rain`, `thunder`, or `moon` |
-| `binary_sensor` | Always - device connectivity (derived from last state poll) | |
+| `sensor` | Uptime, Firmware Version, and Hostname are always created; probes and weather channels are discovered from device data | Uptime is disabled by default; weather states are `clear`, `cloudy`, `rain`, `thunder`, or `moon`; see [weather sensors](#weather-sensors) |
+| `binary_sensor` | Always - device connectivity (derived from last state poll); firmware 1.008 adds Lighting Preview and Firmware Update Available | |
 | `button` | Always - Reboot | |
 
 Channels where `pwm#X#color` is empty are unused and produce no entities. To activate a channel, log into the SunRiser web UI and assign a colour to it - the integration will pick it up automatically on the next poll.
+
+A temperature probe that the controller no longer reports becomes `unknown`. The
+controller itself keeps the last reading for up to about two minutes after a probe
+is unplugged. The entity recovers when the probe returns.
+
+## Firmware versions
+
+| Feature | 1.006 | 1.007 | 1.008 |
+|---|---|---|---|
+| Lights, planners, maintenance, blackout, time-lapse, weather, backup and restore | yes | yes | yes |
+| Thunderstorm switch | yes | yes | yes |
+| Log and error log of an earlier day (`date`) | - | yes | yes |
+| Lighting preview: actions, status, end time and operating mode | - | - | yes |
+| Firmware Update Available | - | - | yes |
+| Cloud dimming attributes | - | - | yes |
+| WiFi MAC address and status LED options (SunRiser 10) | - | - | yes |
+
+Entities for a newer firmware are added on the first poll after the controller
+has been updated. They become unavailable if it is downgraded.
 
 ## Day Planner card
 
@@ -82,7 +101,7 @@ assume that blackout switches every output off.
 |---|---|
 | Blackout Mode switch | Start/end blackout |
 | Existing Maintenance Mode switch | Start/end a maintenance session; remains **on during blackout** for compatibility |
-| Operating Mode sensor | Distinguishes normal, maintenance, blackout and time-lapse; missing state is unknown |
+| Operating Mode sensor | Distinguishes normal, maintenance, blackout, time-lapse and lighting preview; missing state is unknown |
 | Maintenance Ends At sensor | Disabled by default; estimated expiry from the latest firmware countdown; unknown when inactive, indefinite, or not reported |
 | Maintenance Timeout number | Persistent timeout for both modes, 0-10,080 minutes; **0 means never** |
 | Per-channel Maintenance Level number | Dimmable channel's configured maintenance percentage, 0-100 |
@@ -119,6 +138,69 @@ successful poll. A missing assigned profile is shown explicitly until reassigned
 This changes only the channel assignment. Create profiles and edit their shared
 cloud/rain/thunder/moon settings in the vendor interface; no storm commands are
 sent when selecting a profile.
+
+## Lighting preview (firmware 1.008+)
+
+A preview shows the lights as the planners set them at a chosen time of day. Start
+it with [`sunriser.start_lighting_preview`](services.md#lighting-preview) and end
+it with `sunriser.cancel_lighting_preview`. The controller ends it by itself after
+10 minutes. Nothing is saved.
+
+| Entity | Purpose |
+|---|---|
+| Lighting Preview binary sensor | On during a preview; the `preview_time` attribute is the time shown |
+| Lighting Preview Ends At sensor | End time from the controller's countdown; unknown when no preview runs |
+| Operating Mode sensor | Reports `lighting_preview`. Maintenance and blackout take priority: only excluded channels show the preview then |
+
+A preview and a time-lapse replace each other. The Time Lapse Mode switch is off
+during a preview, but turning it off also ends the preview, because the controller
+has one command for both. These also end a preview early:
+
+- Saving any controller setting, from Home Assistant or the controller's own
+  interface. This includes the manager, fixed value, weather profile,
+  maintenance settings, schedules and LED options.
+- Setting a light or switch directly. The controller drops the preview when that
+  manual control ends, after about a minute.
+- Ending maintenance or blackout.
+
+## Weather sensors
+
+Each channel with a weather profile has one sensor. `rain` is reported only while
+a rain front is passing. These attributes describe the plan and the current effect:
+
+| Attribute | Meaning |
+|---|---|
+| `rain_active`, `clouds_active`, `thunder_active`, `moon_active` | The effect is running now |
+| `rain_next_at` | End of the current rain front, or start of the next |
+| `clouds_next_change_at`, `thunder_next_change_at`, `moon_next_change_at` | Next change of that effect |
+| `rain_duration_mins` | Rain planned for the day in minutes. Firmware 1.006 reports the part not yet assigned to a front. It is not the remaining time of a front |
+| `cloud_ticks` | Clouds planned for the day in milliseconds, with the same difference on firmware 1.006 |
+| `clouds_dim`, `clouds_dim_max` | Firmware 1.008: dimming by the current cloud, now and at its darkest, in percent |
+
+The **Thunderstorm** switch starts a storm at once on every channel whose weather
+profile has thunder, and ends it. Its state also shows storms the controller
+started itself. The controller ignores storms during a time-lapse or a lighting
+preview, so the switch reports an error then.
+
+## Firmware update notice (firmware 1.008+)
+
+**Firmware Update Available** repeats the result of the controller's own online
+check. Home Assistant does not contact the vendor and does not install firmware;
+update from the controller's interface. The sensor is off until the controller's
+first successful check, and unknown when update checks are turned off in the
+controller's settings.
+
+## Status LED and WiFi address (SunRiser 10, firmware 1.008+)
+
+These entities are disabled by default; enable them in the entity settings.
+
+| Entity | Purpose |
+|---|---|
+| Firmware Update LED switch | Let the status LED signal that newer firmware was found |
+| Per-probe Warning LED switch | Let the status LED signal a temperature outside the probe's minimum and maximum. Set those limits in the controller's interface |
+| WiFi MAC Address sensor | Address of the WiFi module; read once, and hidden in diagnostics |
+
+The switches are saved settings, not the present state of the LED.
 
 ## Schedule graph
 

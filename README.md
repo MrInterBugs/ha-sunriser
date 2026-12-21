@@ -12,11 +12,12 @@ A community-made Home Assistant custom integration for the [SunRiser 8/10](https
 
 Connects HA to the controller over HTTP using the [MessagePack](https://msgpack.org/) binary protocol. Each active PWM channel gets one or more entities (light, switch, select, number), and there are service actions for backup, restore, scheduling, and diagnostics.
 
-The current release targets **controller firmware 1.006**; compatibility with older firmware is unverified. Home Assistant must be able to reach the controller over your local network.
+The current release targets **controller firmware 1.006 to 1.008**; compatibility with older firmware is unverified. Home Assistant must be able to reach the controller over your local network.
 
 - Control channel outputs and day/week planners, and monitor temperature, weather simulation, and connectivity.
 - Use Maintenance Mode and Blackout Mode, with optional timeout, per-channel level, and exclusion settings. Turning Maintenance Mode off ends either session.
 - Assign existing weather profiles through optional per-channel selectors, and view daily and weekly curves together in the compact, read-only Day Planner card.
+- On firmware 1.008, preview the lighting of any time of day, and see when the controller has found a firmware update.
 - View the operating mode and optionally enable Maintenance Ends At. Maintenance configuration entities and the end-time sensor are disabled by default; enable them from the device's entity settings.
 
 See the [configuration guide](https://mrinterbugs.github.io/ha-sunriser/configuration/) for weather-profile selectors and the read-only daily/weekly schedule graph.

@@ -16,6 +16,7 @@ This section documents the public Python API of the `custom_components.sunriser`
 | [button](button.md) | Reboot button |
 | [number](number.md) | Fixed-brightness number entity per channel |
 | [select](select.md) | Manager-mode select entity per channel |
+| [firmware_1008](firmware_1008.md) | Entities that require firmware 1.008 |
 | [diagnostics](diagnostics.md) | `async_get_config_entry_diagnostics` implementation |
 | [init](init.md) | Integration setup, service registration |
 
@@ -75,5 +76,24 @@ changes in both directions,
 automatic expiry, changing timeout mid-session, excluded/on-off outputs, physical
 button changes, and HA restart during a running session on firmware 1.006 hardware. These checks
 were not performed against the combined v2.1.0 build.
+
+## Firmware 1.007 and 1.008 additions
+
+| Operation/field | Contract |
+|---|---|
+| Start a preview (1.008) | `PUT /state`, integer `timewarp_at` 0-1439, the minute of the day; restarts the 600-second countdown |
+| End a preview or time-lapse | `PUT /state`, integer `timewarp: 0` |
+| Read a preview (1.008) | `GET /state`: `timewarp_at` and `timewarp_at_left` (seconds) exist only during a preview; `timewarp` is also set |
+| Update check (1.008) | `GET /state`: boolean `firmware_new`; always false with configuration `ignoreupgrade` |
+| Cloud dimming (1.008) | `GET /weather`: `clouds_dim` and `clouds_dim_max`, percent |
+| Current rain (all) | `GET /weather`: `rainfront_start` is nonzero only while a front runs |
+| Rain and cloud plan | `rainmins` and `cloudticks`: the whole day since 1.007; the part not yet assigned on 1.006 |
+| Probes (all) | `GET /state`: `sensors` is absent when no probe is present; a new probe reads 0 until its first conversion, about a second |
+| Logs (1.007) | `GET /log` and `/errors` are today's, `/log/YYYYMMDD` and `/errors/YYYYMMDD` an earlier day's; 404 when there is none |
+| WiFi address (1.008, SunRiser 10) | `GET /firmware.mp`: `wifi_mac`, 6 bytes, once known |
+| Status LED (1.008, SunRiser 10) | Configuration booleans `updateled` and `sensors#sensor#<rom>#statusled` |
+
+These were read from the firmware sources and checked against firmware simulators
+of both boards. They were not checked on a physical controller.
 
 ::: custom_components.sunriser.maintenance

@@ -34,6 +34,20 @@ If resets persist, include the integration version, controller firmware version,
 
 This is expected device behaviour. A direct PWM write from HA overrides the running program for approximately one minute, after which the device's own dayplanner or weekplanner schedule resumes. For persistent output, enable the channel's **Manager** select and **Fixed Value** number in its entity settings. Set Manager to `fixed` and choose a Fixed Value between 0 and {{ cfg.pwm_max }}. Switch back to `dayplanner` or `weekplanner` to resume a schedule.
 
+## Weather sensor showed rain that was not running
+
+Releases before 2.4.0 took the rain planned for the day as current rain. The
+sensor could show `rain`, and `rain_active` could be true, for most of the day.
+Update the integration. Automations that use `rain_duration_mins` to detect rain
+should use the sensor state or `rain_active` instead.
+
+## Lighting preview ends early or is refused
+
+A preview needs firmware 1.008. It ends early when a controller setting is saved,
+when a light was set directly, or when maintenance or blackout ends; see
+[lighting preview](configuration.md#lighting-preview-firmware-1008). Home Assistant
+shows a preview started or ended elsewhere after the next poll.
+
 ## Day Planner card is missing or empty
 
 If the card type is missing after installation or an update, reload the dashboard page. The browser must be able to reach `unpkg.com`, which supplies the card's Lit dependency. Check the browser console for a failed module load if it still does not appear.
