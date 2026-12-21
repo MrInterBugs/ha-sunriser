@@ -11,6 +11,8 @@ pycares==5.2.1
 pytest==9.0.3
 pytest-cov==7.1.0
 pytest-homeassistant-custom-component==0.13.375
+# Imported by the test harness; the version Home Assistant 2026.10.4 pins.
+habluetooth==7.1.2
 
 # Linting
 black==26.10.1
