@@ -62,7 +62,8 @@ node --test tests/frontend/*.test.cjs
 
 The normal unit suite mocks controller traffic. `tests/test_device.py` is a
 separate hardware/simulator suite with write and reboot operations; it is
-included in type checking but excluded from the normal test command and CI.
+included in type checking but excluded from the normal test command and CI, and
+skipped unless `SUNRISER_HOST` is set.
 See its module docstring for explicit device-test instructions.
 
 `tests/test_simulator.py` sets up the integration against firmware simulators
