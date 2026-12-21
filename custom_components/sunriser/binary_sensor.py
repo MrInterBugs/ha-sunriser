@@ -13,6 +13,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .coordinator import SunRiserCoordinator
+from .firmware_1008 import setup_firmware_1008_entities
 
 PARALLEL_UPDATES = 0
 
@@ -24,6 +25,7 @@ async def async_setup_entry(
 ) -> None:
     coordinator: SunRiserCoordinator = entry.runtime_data
     async_add_entities([SunRiserConnectivitySensor(coordinator, entry)])
+    setup_firmware_1008_entities(entry, async_add_entities, "binary_sensor")
 
 
 class SunRiserConnectivitySensor(

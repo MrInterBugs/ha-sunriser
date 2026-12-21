@@ -146,7 +146,13 @@ class SunRiserOperatingModeSensor(MaintenanceEntity, SensorEntity):
     """Current mode, without conflating enabled settings and active operation."""
 
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = ["normal", "maintenance", "blackout", "time_lapse"]
+    _attr_options = [
+        "normal",
+        "maintenance",
+        "blackout",
+        "time_lapse",
+        "lighting_preview",
+    ]
 
     def __init__(self, coordinator: SunRiserCoordinator) -> None:
         super().__init__(coordinator, "operating_mode")

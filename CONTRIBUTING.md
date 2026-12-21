@@ -65,6 +65,17 @@ separate hardware/simulator suite with write and reboot operations; it is
 included in type checking but excluded from the normal test command and CI.
 See its module docstring for explicit device-test instructions.
 
+`tests/test_simulator.py` sets up the integration against firmware simulators
+that already run on this machine, and is skipped otherwise:
+
+```sh
+SUNRISER_SIMULATORS=1.008/SR8=8080,1.008/SR10=8081 .venv/bin/pytest tests/test_simulator.py
+```
+
+It contacts only 127.0.0.1 and writes to the simulators, so start them on their
+own SD card images. State in a change whether its evidence is synthetic (mocked
+HTTP), from a simulator, or from a physical controller.
+
 ## Documentation
 
 Edit user guides in `docs/`. API pages are generated from the integration modules;
