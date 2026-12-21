@@ -1,8 +1,8 @@
 # Changelog
 
-## [2.4.0-rc.1] - 2026-12-21
+## [2.4.0-feature-firmware-1.008-beta.1] - 2026-12-21
 
-Release candidate for controller firmware 1.008. Firmware 1.006 and 1.007 remain
+Beta for controller firmware 1.008. Firmware 1.006 and 1.007 remain
 supported.
 
 ### Added
