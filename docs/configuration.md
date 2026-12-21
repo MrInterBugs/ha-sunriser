@@ -149,7 +149,7 @@ it with `sunriser.cancel_lighting_preview`. The controller ends it by itself aft
 | Entity | Purpose |
 |---|---|
 | Lighting Preview binary sensor | On during a preview; the `preview_time` attribute is the time shown |
-| Lighting Preview Ends At sensor | End time from the controller's countdown; unknown when no preview runs |
+| Lighting Preview Ends At sensor | Disabled by default; end time from the controller's countdown; unknown when no preview runs |
 | Operating Mode sensor | Reports `lighting_preview`. Maintenance and blackout take priority: only excluded channels show the preview then |
 
 A preview and a time-lapse replace each other. The Time Lapse Mode switch is off

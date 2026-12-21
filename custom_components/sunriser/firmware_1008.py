@@ -73,6 +73,8 @@ class SunRiserPreviewEndSensor(Firmware1008Entity, SensorEntity):
     """Estimated end of the preview from the last reported countdown."""
 
     _attr_device_class = SensorDeviceClass.TIMESTAMP
+    # Unknown except during a preview; disabled like the maintenance end time.
+    _attr_entity_registry_enabled_default = False
 
     def __init__(self, coordinator: SunRiserCoordinator) -> None:
         super().__init__(

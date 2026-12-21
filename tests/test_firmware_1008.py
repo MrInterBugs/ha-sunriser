@@ -382,6 +382,7 @@ NEW_SR10 = {
     ("switch", f"sensor_{ROM}_warning_led"),
     ("switch", "sensor_ef004d5152530128_warning_led"),
 }
+DISABLED_BY_DEFAULT = NEW_SR10 | {("sensor", "lighting_preview_ends_at")}
 
 
 @pytest.mark.parametrize("name", CAPTURED)
@@ -399,11 +400,13 @@ async def test_entities_match_release_and_board(
         # Available since 1.006 because the assigned program has thunderstorms.
         assert _state(hass, "switch", "thunderstorm").state == "off"
         registry = entity_registry.async_get(hass)
-        for platform, suffix in expected & NEW_SR10:
+        for platform, suffix in expected:
             entity = registry.async_get(
                 require_value(_entity_id(hass, platform, suffix))
             )
-            assert require_value(entity).disabled
+            assert require_value(entity).disabled is (
+                (platform, suffix) in DISABLED_BY_DEFAULT
+            )
         # One poll is three requests on every release; nothing was added.
         assert len(http.requests[("GET", _url("state"))]) == 1
         assert len(http.requests[("GET", _url("weather"))]) == 1
@@ -428,6 +431,7 @@ async def test_entities_appear_after_a_firmware_upgrade_without_reload(
     hass: HomeAssistant, mock_config_entry: MockConfigEntry
 ) -> None:
     _enable(hass, mock_config_entry, "switch", "firmware_update_led")
+    _enable(hass, mock_config_entry, "sensor", "lighting_preview_ends_at")
     dependent = (
         ("binary_sensor", "firmware_update_available"),
         ("switch", "firmware_update_led"),
@@ -476,6 +480,8 @@ async def test_entities_appear_after_a_firmware_upgrade_without_reload(
 async def test_preview_is_not_reported_as_time_lapse(
     hass: HomeAssistant, mock_config_entry: MockConfigEntry
 ) -> None:
+    # Also what an installation of beta 1 has: enabled before the default changed.
+    _enable(hass, mock_config_entry, "sensor", "lighting_preview_ends_at")
     with controller_http() as http:
         coordinator = await _load(
             hass, http, mock_config_entry, mode="lighting_preview"
@@ -972,7 +978,9 @@ async def test_new_entities_share_the_existing_device(
     assert len(devices) == 1
 
 
-def test_translations_cover_every_new_entity_and_error() -> None:
+def test_translations_cover_every_new_entity_and_error(
+    coordinator: SunRiserCoordinator,
+) -> None:
     root = Path(__file__).parent.parent / "custom_components" / "sunriser"
     strings = json.loads((root / "strings.json").read_text())
     assert strings == json.loads((root / "translations" / "en.json").read_text())
@@ -982,6 +990,11 @@ def test_translations_cover_every_new_entity_and_error() -> None:
     )
     assert {"lighting_preview_ends_at", "wifi_mac"} <= set(entity["sensor"])
     assert "lighting_preview" in entity["sensor"]["operating_mode"]["state"]
+    icons = json.loads((root / "icons.json").read_text())["entity"]
+    options = set(require_value(SunRiserWeatherChannelSensor(coordinator, 1).options))
+    assert set(entity["sensor"]["weather_channel"]["state"]) == options
+    assert set(icons["sensor"]["weather_channel"]["state"]) == options
+    assert set(icons["switch"]["blackout"]["state"]) == {"on", "off"}
     assert {
         "thunderstorm",
         "firmware_update_led",

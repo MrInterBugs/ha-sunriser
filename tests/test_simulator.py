@@ -209,6 +209,13 @@ async def simulator(
     entry.add_to_hass(hass)
     registry = entity_registry.async_get(hass)
     probes = list((await _get(base, "state"))["sensors"])
+    if firmware == "1.008":
+        registry.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            f"{entry.entry_id}_lighting_preview_ends_at",
+            config_entry=entry,
+        )
     for platform, suffix in (
         ("sensor", "wifi_mac"),
         ("switch", "firmware_update_led"),
@@ -236,7 +243,7 @@ async def simulator(
 
 async def test_weather_without_and_with_rain(simulator: Simulator) -> None:
     state = simulator.state("sensor", "weather_1")
-    assert state.state in ("clear", "cloudy")
+    assert state.state in ("clear", "cloudy", "moon")
     assert state.attributes["rain_duration_mins"] > 0  # planned for the day
     assert state.attributes["rain_active"] is False
     assert ("clouds_dim" in state.attributes) is (simulator.firmware >= (1, 8))
@@ -251,7 +258,7 @@ async def test_weather_without_and_with_rain(simulator: Simulator) -> None:
 
     await simulator.switch("thunderstorm", False)
     state = simulator.state("sensor", "weather_1")
-    assert state.state in ("clear", "cloudy")
+    assert state.state in ("clear", "cloudy", "moon")
     assert state.attributes["rain_active"] is False
 
 

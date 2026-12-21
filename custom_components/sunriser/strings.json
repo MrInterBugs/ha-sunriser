@@ -114,7 +114,14 @@
         "name": "Hostname"
       },
       "weather_channel": {
-        "name": "{channel} Weather"
+        "name": "{channel} Weather",
+        "state": {
+          "clear": "Clear",
+          "cloudy": "Cloudy",
+          "rain": "Rain",
+          "thunder": "Thunder",
+          "moon": "Moon"
+        }
       },
       "operating_mode": {
         "name": "Operating Mode",

@@ -194,6 +194,8 @@ class SunRiserWeatherChannelSensor(
 
     _attr_has_entity_name = True
     _attr_translation_key = "weather_channel"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["clear", "cloudy", "rain", "thunder", "moon"]
 
     def __init__(self, coordinator: SunRiserCoordinator, channel: int) -> None:
         super().__init__(coordinator)
