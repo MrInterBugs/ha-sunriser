@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.4.0-feature-firmware-1.008-beta.2] - 2026-12-21
+
+Display changes since beta 1. Everything else in beta 1 is included.
+
+### Changed
+
+- Weather sensors show Clear, Cloudy, Rain, Thunder or Moon, each with its own
+  icon, and offer these states in the automation editor. The state values used
+  by automations and templates are still `clear`, `cloudy`, `rain`, `thunder`
+  and `moon`.
+- Blackout Mode has its own icon, also used by Operating Mode during a blackout.
+- Lighting Preview Ends At is disabled by default for new installations.
+  Installations that already have it from beta 1 keep it enabled.
+
 ## [2.4.0-feature-firmware-1.008-beta.1] - 2026-12-21
 
 Beta for controller firmware 1.008. Firmware 1.006 and 1.007 remain
