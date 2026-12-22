@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Any, Literal, TypedDict
@@ -56,6 +57,17 @@ class DayplannerMarker(TypedDict):
     percent: int
 
 
+# The controller's HTTP agent names the running build, for example
+# "SunRiser10/1.008-rust (https://github.com/LEDaquaristik/sunriser)".
+_SERVER_VERSION = re.compile(r"SunRiser\d+/(\d+\.\d+(?:-[0-9A-Za-z.]{1,24})?)(?:\s|$)")
+
+
+def _server_version(server: str | None) -> str | None:
+    """The firmware version in a controller's Server header, if it has one."""
+    match = _SERVER_VERSION.match(server or "")
+    return match.group(1) if match else None
+
+
 class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
     """Coordinator that polls /state and holds device config."""
 
@@ -73,6 +85,8 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
 
         # Device configuration refreshed alongside state and weather.
         self.config: dict[str, Any] = {}
+        # Firmware version from the Server header of the last state read.
+        self.reported_version: str | None = None
 
         # Number of consecutive poll failures. Entities only go unavailable
         # after this reaches _FAILURE_GRACE (3 missed check-ins).
@@ -125,16 +139,22 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
 
     @property
     def firmware_version(self) -> str | None:
-        """Running firmware, distinct from the saved configuration version."""
-        return self.config.get("factory_version") or None
+        """Running firmware as the controller names it, such as 1.008-rust.
+
+        Only the HTTP agent tells the Rust build of 1.008 apart. Without it, the
+        configuration's factory_version is shown.
+        """
+        return self.reported_version or self.config.get("factory_version") or None
 
     def _firmware_at_least(self, *minimum: int) -> bool:
-        """Compare the running release; unknown versions fail closed."""
+        """Compare the running release; unknown versions fail closed.
+
+        factory_version is the release, 1.008 for both builds of it, so the
+        Rust build gets the same features.
+        """
+        release = self.config.get("factory_version") or ""
         try:
-            return (
-                tuple(int(part) for part in (self.firmware_version or "").split("."))
-                >= minimum
-            )
+            return tuple(int(part) for part in release.split(".")) >= minimum
         except ValueError:
             return False
 
@@ -535,7 +555,9 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
             timeout=aiohttp.ClientTimeout(total=10),
         ) as resp:
             resp.raise_for_status()
-            return decode_state(await resp.read())
+            state = decode_state(await resp.read())
+            self.reported_version = _server_version(resp.headers.get("Server"))
+            return state
 
     async def async_get_weather(self) -> list[Any]:
         """GET /weather - returns per-channel weather simulation state.

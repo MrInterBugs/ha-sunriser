@@ -18,6 +18,7 @@ async def async_get_config_entry_diagnostics(
     return {
         "config_entry": dict(entry.data),
         "coordinator_config": coordinator.config,
+        "reported_version": coordinator.reported_version,
         "coordinator_state": coordinator.data,
         # Shows only whether the address was read; it identifies the device.
         "wifi_mac": REDACTED if coordinator.wifi_mac else None,

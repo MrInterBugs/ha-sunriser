@@ -58,6 +58,10 @@ is unplugged. The entity recovers when the probe returns.
 Entities for a newer firmware are added on the first poll after the controller
 has been updated. They become unavailable if it is downgraded.
 
+The Rust build of 1.008 has the same features as 1.008. Firmware Version and the
+device page show `1.008-rust` for it, as the controller reports in its HTTP
+`Server` header.
+
 ## Day Planner card
 
 The integration registers the card resource automatically. Edit a dashboard, add a **SunRiser Day Planner** card, or use a Manual card with this YAML:

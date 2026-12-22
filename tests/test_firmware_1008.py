@@ -25,7 +25,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from yarl import URL
 
 from custom_components.sunriser.const import DOMAIN
-from custom_components.sunriser.coordinator import SunRiserCoordinator
+from custom_components.sunriser.coordinator import SunRiserCoordinator, _server_version
 from custom_components.sunriser.diagnostics import async_get_config_entry_diagnostics
 from custom_components.sunriser.responses import (
     InvalidResponse,
@@ -101,9 +101,11 @@ def _reply(
     state: dict[str, Any],
     weather: list[Any],
     config: dict[str, Any],
+    server: str | None = None,
 ) -> None:
     """Register the three replies of one poll."""
-    http.get(f"{BASE}/state", body=msgpack.packb(state))
+    headers = None if server is None else {"Server": server}
+    http.get(f"{BASE}/state", body=msgpack.packb(state), headers=headers)
     http.get(f"{BASE}/weather", body=msgpack.packb(weather))
     http.post(f"{BASE}/", body=msgpack.packb(config))
 
@@ -114,12 +116,14 @@ async def _load(
     entry: MockConfigEntry,
     name: str = "1.008/SR10",
     mode: str = "normal",
+    server: str | None = None,
     **config: Any,
 ) -> SunRiserCoordinator:
     """Set the integration up from one captured snapshot."""
     values = _config(name.split("/")[0], **config)
     http.post(f"{BASE}/", body=msgpack.packb(values))
-    _reply(http, CAPTURED[name][mode]["state"], CAPTURED[name][mode]["weather"], values)
+    snapshot = CAPTURED[name][mode]
+    _reply(http, snapshot["state"], snapshot["weather"], values, server)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -134,6 +138,7 @@ async def _poll(
     coordinator: SunRiserCoordinator,
     name: str,
     mode: str,
+    server: str | None = None,
     **config: Any,
 ) -> None:
     snapshot = CAPTURED[name][mode]
@@ -142,6 +147,7 @@ async def _poll(
         snapshot["state"],
         snapshot["weather"],
         _config(name.split("/")[0], **config),
+        server,
     )
     await coordinator.async_refresh()
     await hass.async_block_till_done()
@@ -1006,6 +1012,98 @@ def test_translations_cover_every_new_entity_and_error(
         "thunderstorm_suspended",
         "daily_logs_unsupported",
     } <= set(strings["exceptions"])
+
+
+# ---------------------------------------------------------------------------
+# The Rust build of 1.008
+# ---------------------------------------------------------------------------
+
+AGENT = "SunRiser{board}/{version} (https://github.com/LEDaquaristik/sunriser)"
+
+
+def _device(hass: HomeAssistant, entry: MockConfigEntry) -> device_registry.DeviceEntry:
+    (device,) = device_registry.async_entries_for_config_entry(
+        device_registry.async_get(hass), entry.entry_id
+    )
+    return device
+
+
+@pytest.mark.parametrize(
+    "server,expected",
+    [
+        (AGENT.format(board=10, version="1.008-rust"), "1.008-rust"),
+        (AGENT.format(board=8, version="1.008-rust"), "1.008-rust"),
+        (AGENT.format(board=10, version="1.008"), "1.008"),
+        (AGENT.format(board=8, version="1.006"), "1.006"),
+        ("SunRiser10/1.008-rust", "1.008-rust"),
+        (None, None),
+        ("", None),
+        ("nginx/1.25.3", None),
+        ("SunRiser10/rust (x)", None),
+        ("Proxy SunRiser10/1.008-rust", None),
+        ("SunRiser10/1.008-" + "x" * 25, None),
+    ],
+)
+def test_version_from_the_server_header(
+    server: str | None, expected: str | None
+) -> None:
+    assert _server_version(server) == expected
+
+
+@pytest.mark.parametrize("board", ["SR8", "SR10"])
+async def test_rust_build_is_named_and_has_every_feature(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, board: str
+) -> None:
+    server = AGENT.format(board=board[2:], version="1.008-rust")
+    with controller_http() as http:
+        coordinator = await _load(
+            hass, http, mock_config_entry, f"1.008/{board}", server=server
+        )
+        assert coordinator.firmware_version == "1.008-rust"
+        assert _state(hass, "sensor", "firmware").state == "1.008-rust"
+        assert _device(hass, mock_config_entry).sw_version == "1.008-rust"
+        # The same entities as the C build of 1.008.
+        expected: set[tuple[str, str]] = NEW_BOTH_BOARDS | (
+            NEW_SR10 if board == "SR10" else set()
+        )
+        assert {k for k in NEW_BOTH_BOARDS | NEW_SR10 if _entity_id(hass, *k)} == (
+            expected
+        )
+        assert _state(hass, "binary_sensor", "lighting_preview").state == "off"
+        assert _state(hass, "switch", "thunderstorm").state == "off"
+        # Writes still carry the release as save_version.
+        http.put(f"{BASE}/", body="OK")
+        await coordinator.async_set_config({"pwm#1#fixed": 5})
+        sent = msgpack.unpackb(http.requests[("PUT", _url(""))][-1].data)
+        assert sent["save_version"] == "1.008"
+        diagnostics = await async_get_config_entry_diagnostics(hass, mock_config_entry)
+        assert diagnostics["reported_version"] == "1.008-rust"
+
+
+async def test_switching_between_the_c_and_rust_builds(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> None:
+    c_build = AGENT.format(board=10, version="1.008")
+    rust_build = AGENT.format(board=10, version="1.008-rust")
+
+    def shown() -> tuple[str, str | None]:
+        device = _device(hass, mock_config_entry)
+        return _state(hass, "sensor", "firmware").state, device.sw_version
+
+    with controller_http() as http:
+        coordinator = await _load(hass, http, mock_config_entry, server=c_build)
+        assert shown() == ("1.008", "1.008")
+        await _poll(hass, http, coordinator, "1.008/SR10", "normal", rust_build)
+        assert shown() == ("1.008-rust", "1.008-rust")
+        # Without a usable header the configuration's version is shown.
+        await _poll(hass, http, coordinator, "1.008/SR10", "normal")
+        assert shown() == ("1.008", "1.008")
+        await _poll(hass, http, coordinator, "1.008/SR10", "normal", rust_build)
+        # A failed state read keeps the last name.
+        http.get(f"{BASE}/state", exception=aiohttp.ClientConnectionError())
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert coordinator.firmware_version == "1.008-rust"
 
 
 # ---------------------------------------------------------------------------

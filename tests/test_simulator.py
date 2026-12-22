@@ -345,6 +345,26 @@ async def test_lighting_preview(simulator: Simulator) -> None:
     await simulator.eventually(lambda: preview().state == "off", 10)
 
 
+async def test_firmware_version_names_the_running_build(simulator: Simulator) -> None:
+    """The Rust build of 1.008 tells itself apart only in its Server header."""
+    server = ""
+    for attempt in range(3):
+        try:
+            async with (
+                _session() as session,
+                session.get(f"{simulator.base}/ok") as reply,
+            ):
+                server = reply.headers["Server"]
+            break
+        except aiohttp.ServerDisconnectedError:
+            if attempt == 2:
+                raise
+    build = server.split("/", 1)[1].split()[0]
+    major, minor = simulator.firmware
+    assert build.split("-")[0] == f"{major}.{minor:03d}"
+    assert simulator.state("sensor", "firmware").state == build
+
+
 async def test_update_check_and_probes(simulator: Simulator) -> None:
     probes = {
         rom: reading[1] / 10
