@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.4.0-feature-firmware-1.008-beta.3] - 2026-12-22
+
+Support for the Rust build of firmware 1.008. Everything in beta 2 is included.
+
+### Added
+
+- The Rust build of 1.008 is shown as `1.008-rust` in Firmware Version and on
+  the device page, as the controller names itself in its HTTP `Server` header. It
+  has every 1.008 feature, as the C build does. Firmware Version falls back to the
+  configuration's `factory_version` when the header does not name a version.
+- The reported version is included in diagnostics.
+
+### Upgrade
+
+- Nothing changes for the C build of any supported firmware. No extra requests
+  are made: the version comes from the state read of each poll.
+
 ## [2.4.0-feature-firmware-1.008-beta.2] - 2026-12-21
 
 Display changes since beta 1. Everything else in beta 1 is included.
