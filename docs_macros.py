@@ -47,6 +47,7 @@ def define_env(env: MacroEnvironment) -> None:
     ).read_text()
 
     failure_grace = _parse_int("_FAILURE_GRACE", coord_text, 3)
+    settings_interval = _parse_int("_SETTINGS_INTERVAL", coord_text, 300)
     scan_interval = const.DEFAULT_SCAN_INTERVAL
 
     services_path = _ROOT / "custom_components" / "sunriser" / "services.yaml"
@@ -61,6 +62,7 @@ def define_env(env: MacroEnvironment) -> None:
         "scan_interval_max": 3600,
         "pwm_max": const.PWM_MAX,
         "failure_grace": failure_grace,
+        "settings_interval": settings_interval,
     }
 
     @env.macro

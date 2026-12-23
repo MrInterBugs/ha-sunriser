@@ -32,7 +32,7 @@ GET  /reboot    ->  reboots device
 DELETE /        ->  factory reset
 ```
 
-MessagePack request bodies use `Content-Type: application/x-msgpack`. Write methods accept successful HTTP status codes and raise on HTTP errors. The HTTP session uses normal connection reuse.
+MessagePack request bodies use `Content-Type: application/x-msgpack`. Write methods accept successful HTTP status codes and raise on HTTP errors. Every request uses its own connection with `Connection: close`, and requests are sent one after another, because a SunRiser 10 on WiFi serves one connection at a time. Reads are repeated a few times while the controller is busy; writes and commands are sent once.
 
 ## Firmware 1.006 maintenance contract
 
@@ -57,11 +57,10 @@ new fields. No vendor code is copied into the integration.
 | Legacy level fallback | If dimmable channel level is unset, floor `service_value / 10`, clamped to 0-100; otherwise default 100 |
 
 Configuration reads use the existing `POST /` key list. Writes use `PUT /` with
-only changed keys and the existing `save_version` metadata. All new fields share
-the normal bulk configuration poll. Existing maintenance switch identity and
+only changed keys and the existing `save_version` metadata. All new fields are
+read together with the other settings. Existing maintenance switch identity and
 session semantics are retained. New entities are firmware-gated and discovered
-on polling; unknown versions do not enable writes. No additional pacing or global
-request queue is introduced.
+on polling; unknown versions do not enable writes.
 
 The vendor UI confirms that starting either mode can replace the other, that
 excluded channels continue outside its control, and that saved settings affect

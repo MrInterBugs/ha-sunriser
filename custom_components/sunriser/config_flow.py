@@ -25,6 +25,7 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
 )
+from .retry import RetryBudget, async_retry_read, single_attempt
 from .schema import vol
 
 _LOGGER = logging.getLogger(__name__)
@@ -40,20 +41,23 @@ STEP_SCHEMA = vol.Schema(
 async def _test_connection(host: str, port: int) -> str | None:
     """Return None on success or an error key string on failure."""
     url = f"http://{host}:{port}/ok"
-    try:
-        async with aiohttp.ClientSession() as session:
+
+    async def read_ok() -> bool:
+        async with aiohttp.ClientSession(trace_configs=[single_attempt()]) as session:
             async with session.get(
                 url, timeout=aiohttp.ClientTimeout(total=10)
             ) as resp:
-                if resp.status != 200:
-                    return "cannot_connect"
-                text = await resp.text()
-                if text.strip() != "OK":
-                    return "cannot_connect"
-    except aiohttp.ClientConnectorError:
-        return "cannot_connect"
+                if resp.status == 503:
+                    resp.raise_for_status()  # Busy: worth another attempt.
+                return resp.status == 200 and (await resp.text()).strip() == "OK"
+
+    try:
+        if not await async_retry_read(read_ok, RetryBudget()):
+            return "cannot_connect"
     except TimeoutError:
         return "timeout"
+    except aiohttp.ClientError:
+        return "cannot_connect"
     except Exception:  # noqa: BLE001
         _LOGGER.exception("Unexpected error connecting to %s", host)
         return "unknown"

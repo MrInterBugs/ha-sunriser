@@ -180,6 +180,9 @@
     }
   },
   "exceptions": {
+    "channel_changed": {
+      "message": "Channel {channel} was set up differently on the controller. Its entities are being updated."
+    },
     "device_required": {
       "message": "Select a SunRiser controller using device_id when multiple controllers are loaded"
     },

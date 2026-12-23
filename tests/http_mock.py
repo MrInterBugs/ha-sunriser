@@ -9,6 +9,8 @@ the controller tests rely on:
   served in the order they were registered;
 - a request with no reply left fails like an unreachable controller
   (``aiohttp.ClientConnectionError``);
+- without such a reply, ``answer_config`` and ``answer_get`` make the mock answer
+  like a running controller: exactly the requested keys, as often as asked;
 - ``requests`` records what was sent, keyed by ``(METHOD, URL)``.
 """
 
@@ -24,6 +26,7 @@ from typing import Any
 from unittest.mock import patch
 
 import aiohttp
+import msgpack
 from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMocker,
     AiohttpClientMockResponse,
@@ -56,6 +59,30 @@ class ControllerHttp:
         self.requests: defaultdict[tuple[str, URL], list[SentRequest]] = defaultdict(
             list
         )
+        self._config: dict[str, Any] | None = None
+        self._get: dict[URL, Any] = {}
+
+    def answer_config(self, config: dict[str, Any]) -> None:
+        """Answer configuration reads from ``config`` and store writes in it."""
+        self._config = config
+
+    def answer_get(self, url: str, value: Any) -> None:
+        """Answer a path with the current content of ``value``, and accept a PUT."""
+        self._get[URL(url)] = value
+
+    def count(self, method: str) -> int:
+        """How many requests of this kind were sent, to any path."""
+        return sum(len(sent) for key, sent in self.requests.items() if key[0] == method)
+
+    @property
+    def config_reads(self) -> list[list[str]]:
+        """The keys of each configuration read, in order."""
+        return [
+            msgpack.unpackb(sent.data, raw=False)
+            for (method, _), requests in self.requests.items()
+            if method == "POST"
+            for sent in requests
+        ]
 
     def _add(
         self,
@@ -115,11 +142,26 @@ class ControllerHttp:
     ) -> None:
         self._add("DELETE", url, body, status, headers, exception)
 
+    def _default(self, method: str, url: URL, data: Any) -> bytes | None:
+        if url in self._get:
+            return msgpack.packb(self._get[url]) if method == "GET" else b""
+        if url.path == "/" and self._config is not None:
+            if method == "POST":
+                keys: list[str] = msgpack.unpackb(data, raw=False)
+                return msgpack.packb({name: self._config.get(name) for name in keys})
+            if method == "PUT":
+                self._config.update(msgpack.unpackb(data, raw=False))
+                return b""
+        return None
+
     async def _answer(self, method: str, url: URL, data: Any) -> Any:
         key = (method.upper(), url)
         self.requests[key].append(SentRequest(data))
         queue = self._replies.get(key)
         if not queue:
+            body = self._default(key[0], url, data)
+            if body is not None:
+                return AiohttpClientMockResponse(method, url, response=body)
             raise aiohttp.ClientConnectionError(f"Connection refused: {method} {url}")
         reply = queue.popleft()
         if reply.exception is not None:

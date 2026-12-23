@@ -71,6 +71,7 @@ class SunRiserPWMFixedNumber(CoordinatorEntity[SunRiserCoordinator], NumberEntit
 
     async def async_set_native_value(self, value: float) -> None:
         int_value = int(value)
+        await self.coordinator.async_confirm_channel(self._pwm_num)
         await self.coordinator.async_set_config(
             {f"pwm#{self._pwm_num}#fixed": int_value}
         )

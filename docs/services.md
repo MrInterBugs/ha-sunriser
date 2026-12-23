@@ -91,7 +91,7 @@ data:
 
 ## Day planner schedules
 
-Read a channel's stored day planner markers from HA's configuration cache:
+Read a channel's stored day planner markers. They are read from the controller again if they are more than a minute old; if it does not answer, the last known ones are returned:
 
 ```yaml
 action: sunriser.get_dayplanner_schedule

@@ -149,7 +149,7 @@ class SunRiserStatusLedSwitch(SunRiser10Entity, SwitchEntity):
     @property
     def is_on(self) -> bool | None:
         # An option that was never saved is reported as None and is off. The key
-        # is missing until the first read after an upgrade.
+        # is missing when the controller only ever sent an unusable value.
         if self._config_key not in self.coordinator.config:
             return None
         return bool(self.coordinator.config[self._config_key])

@@ -7,7 +7,7 @@ Several sensor types are created at startup and dynamically as new data appears.
 | Entity | Source key | Notes |
 |---|---|---|
 | Uptime | `state.uptime` | Seconds since last boot |
-| Firmware Version | `config.factory_version` | Running firmware; refreshed with periodic configuration reads |
+| Firmware Version | HTTP `Server` header, else `config.factory_version` | Running firmware; refreshed with every poll |
 | Hostname | `config.hostname` | Device hostname |
 
 These use `EntityCategory.DIAGNOSTIC`.

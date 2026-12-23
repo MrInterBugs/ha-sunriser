@@ -10,7 +10,7 @@ Check that the SunRiser is on the same network as HA and is reachable from HA. O
 
 **Symptom:** The device is found but no light, switch, number, or select entities are created.
 
-Entities are created as part of successful setup. Check the HA logs for failed state or configuration reads if setup is retrying. Each active PWM channel must have a `color` field set in the device configuration; an empty `color` means the channel is unused. Assign a colour in the device web UI and the integration will discover the channel on the next successful poll.
+Entities are created as part of successful setup. Check the HA logs for failed state or configuration reads if setup is retrying. Each active PWM channel must have a `color` field set in the device configuration; an empty `color` means the channel is unused. Assign a colour in the device web UI and the integration will discover the channel within about {{ cfg.settings_interval // 60 }} minutes, or at once when you reload it.
 
 ## State values stop updating
 
@@ -25,6 +25,29 @@ successful state read alone does not mean configuration or weather is fresh.
 These failures do not change the existing state-read availability grace period.
 Unexpected programming errors are logged by Home Assistant with a traceback,
 rather than being classified as a controller connection failure.
+
+## A setting changed in the controller's interface does not appear
+
+Home Assistant reads settings such as names, managers and channel types about
+every {{ cfg.settings_interval // 60 }} minutes. To see a change at once, use the
+`homeassistant.update_entity` action on any entity of the controller. See
+[how polling works](configuration.md#how-polling-works).
+
+## An action fails although the controller works
+
+**Symptom:** A light, switch or setting reports a connection error now and then.
+
+A SunRiser 10 on WiFi serves one connection at a time. If its website is loading
+at that moment, the command is turned away. Home Assistant repeats reads, but
+never commands or settings, because the first one may have been carried out.
+Check the state and repeat the action. Close browser tabs with the controller's
+website that you do not need; Ethernet does not have this limit.
+
+If an action reports that the channel's use changed, the channel was changed from
+a light to a switch or the reverse, or is no longer in use. Its entities are
+updated with the same check.
+
+## Reporting connection problems
 
 If resets persist, include the integration version, controller firmware version, poll interval, and relevant HA/controller logs in an issue.
 

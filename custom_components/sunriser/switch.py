@@ -107,11 +107,11 @@ class SunRiserMaintenanceSwitch(CoordinatorEntity[SunRiserCoordinator], SwitchEn
 
     async def async_turn_on(self, **kwargs: object) -> None:
         await self.coordinator.async_set_service_mode(True)
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_request_refresh(with_settings=False)
 
     async def async_turn_off(self, **kwargs: object) -> None:
         await self.coordinator.async_set_service_mode(False)
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_request_refresh(with_settings=False)
 
 
 class SunRiserSwitch(CoordinatorEntity[SunRiserCoordinator], SwitchEntity):
@@ -136,12 +136,14 @@ class SunRiserSwitch(CoordinatorEntity[SunRiserCoordinator], SwitchEntity):
         return self.coordinator.pwm_value(self._pwm_num) > 0
 
     async def async_turn_on(self, **kwargs: object) -> None:
+        await self.coordinator.async_confirm_channel(self._pwm_num, onoff=True)
         await self.coordinator.async_set_pwms({str(self._pwm_num): PWM_MAX})
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_request_refresh(with_settings=False)
 
     async def async_turn_off(self, **kwargs: object) -> None:
+        await self.coordinator.async_confirm_channel(self._pwm_num, onoff=True)
         await self.coordinator.async_set_pwms({str(self._pwm_num): 0})
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_request_refresh(with_settings=False)
 
 
 class SunRiserTimelapseSwitch(CoordinatorEntity[SunRiserCoordinator], SwitchEntity):
@@ -164,11 +166,11 @@ class SunRiserTimelapseSwitch(CoordinatorEntity[SunRiserCoordinator], SwitchEnti
 
     async def async_turn_on(self, **kwargs: object) -> None:
         await self.coordinator.async_set_timewarp(True)
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_request_refresh(with_settings=False)
 
     async def async_turn_off(self, **kwargs: object) -> None:
         await self.coordinator.async_set_timewarp(False)
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_request_refresh(with_settings=False)
 
 
 class SunRiserThunderstormSwitch(CoordinatorEntity[SunRiserCoordinator], SwitchEntity):

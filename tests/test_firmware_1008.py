@@ -103,11 +103,11 @@ def _reply(
     config: dict[str, Any],
     server: str | None = None,
 ) -> None:
-    """Register the three replies of one poll."""
+    """Register the replies of one poll."""
     headers = None if server is None else {"Server": server}
     http.get(f"{BASE}/state", body=msgpack.packb(state), headers=headers)
     http.get(f"{BASE}/weather", body=msgpack.packb(weather))
-    http.post(f"{BASE}/", body=msgpack.packb(config))
+    http.answer_config(config)
 
 
 async def _load(
@@ -121,7 +121,6 @@ async def _load(
 ) -> SunRiserCoordinator:
     """Set the integration up from one captured snapshot."""
     values = _config(name.split("/")[0], **config)
-    http.post(f"{BASE}/", body=msgpack.packb(values))
     snapshot = CAPTURED[name][mode]
     _reply(http, snapshot["state"], snapshot["weather"], values, server)
     entry.add_to_hass(hass)
@@ -451,16 +450,14 @@ async def test_entities_appear_after_a_firmware_upgrade_without_reload(
             )
         }
         assert _entity_id(hass, "binary_sensor", "lighting_preview") is None
-        # The poll that finds the new release still asked for the old settings.
+        # The restart shows in the uptime. The new settings are read in the poll
+        # that finds the new release.
         snapshot = CAPTURED["1.008/SR10"]["normal"]
-        config = {**_config("1.007"), "factory_version": "1.008"}
-        _reply(http, snapshot["state"], snapshot["weather"], config)
+        state = {**snapshot["state"], "uptime": 5}
+        _reply(http, state, snapshot["weather"], _config("1.008"))
         await coordinator.async_refresh()
         await hass.async_block_till_done()
         assert _state(hass, "binary_sensor", "lighting_preview").state == "off"
-        for platform, suffix in dependent:
-            assert _state(hass, platform, suffix).state == STATE_UNKNOWN
-        await _poll(hass, http, coordinator, "1.008/SR10", "normal")
         for platform, suffix in dependent:
             assert _state(hass, platform, suffix).state == "off"
         # A second poll adds nothing twice.
@@ -684,7 +681,7 @@ async def test_firmware_update_available(
     expected: str,
 ) -> None:
     with controller_http() as http:
-        coordinator = await _load(hass, http, mock_config_entry)
+        coordinator = await _load(hass, http, mock_config_entry, ignoreupgrade=ignored)
         state = {**CAPTURED["1.008/SR10"]["normal"]["state"], "firmware_new": reported}
         _reply(http, state, [], _config("1.008", ignoreupgrade=ignored))
         await coordinator.async_refresh()
@@ -759,6 +756,15 @@ async def test_status_led_switches(
     assert _state(hass, "switch", suffix).name.endswith(names[suffix])
 
 
+async def test_unusable_status_led_option_is_unknown(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> None:
+    _enable(hass, mock_config_entry, "switch", "firmware_update_led")
+    with controller_http() as http:
+        await _load(hass, http, mock_config_entry, updateled="on")
+        assert _state(hass, "switch", "firmware_update_led").state == STATE_UNKNOWN
+
+
 async def test_wifi_mac_is_read_once_while_enabled(
     hass: HomeAssistant, mock_config_entry: MockConfigEntry
 ) -> None:
@@ -779,7 +785,7 @@ async def test_wifi_mac_is_read_once_while_enabled(
         # A failed read is retried later and does not fail the poll.
         coordinator._wifi_mac_retry_at = None
         await _poll(hass, http, coordinator, "1.008/SR10", "normal")
-        assert len(http.requests[requests]) == 2
+        assert len(http.requests[requests]) == 1 + 4  # three quick repeats
         assert coordinator.last_update_success
 
         coordinator._wifi_mac_retry_at = None
@@ -789,7 +795,7 @@ async def test_wifi_mac_is_read_once_while_enabled(
 
         coordinator._wifi_mac_retry_at = None
         await _poll(hass, http, coordinator, "1.008/SR10", "normal")
-        assert len(http.requests[requests]) == 3
+        assert len(http.requests[requests]) == 1 + 4 + 1
 
     diagnostics = await async_get_config_entry_diagnostics(hass, mock_config_entry)
     assert diagnostics["wifi_mac"] == "**REDACTED**"
@@ -849,7 +855,6 @@ async def test_thunderstorm_switch_needs_a_program_and_firmware(
     with controller_http() as http:
         values = _config("1.005")
         snapshot = CAPTURED["1.006/SR8"]["normal"]
-        http.post(f"{BASE}/", body=msgpack.packb(values))
         _reply(http, snapshot["state"], snapshot["weather"], values)
         mock_config_entry.add_to_hass(hass)
         assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
@@ -860,7 +865,7 @@ async def test_thunderstorm_switch_needs_a_program_and_firmware(
         # Upgrade, first without a program that has thunderstorms.
         _reply(
             http,
-            snapshot["state"],
+            {**snapshot["state"], "uptime": 5},
             [{"weather_program_id": 1, "clouds_state": 0}],
             _config("1.006"),
         )
@@ -1111,20 +1116,15 @@ async def test_switching_between_the_c_and_rust_builds(
 # ---------------------------------------------------------------------------
 
 
-async def test_dropped_configuration_read_is_repeated_once(
+async def test_dropped_configuration_read_is_repeated(
     hass: HomeAssistant, mock_config_entry: MockConfigEntry
 ) -> None:
+    """Firmware 1.006 drops a new connection while the last one is closing."""
     coordinator = SunRiserCoordinator(hass, mock_config_entry)
-    dropped = aiohttp.ServerDisconnectedError()
     with controller_http() as http:
-        http.post(f"{BASE}/", exception=dropped)
+        http.post(f"{BASE}/", exception=aiohttp.ServerDisconnectedError())
         http.post(f"{BASE}/", body=msgpack.packb({"name": "Tank"}))
         assert await coordinator.async_get_config(["name"]) == {"name": "Tank"}
-
-        http.post(f"{BASE}/", exception=dropped)
-        http.post(f"{BASE}/", exception=dropped)
-        with pytest.raises(aiohttp.ServerDisconnectedError):
-            await coordinator.async_get_config(["name"])
 
 
 async def test_dropped_write_is_not_repeated(

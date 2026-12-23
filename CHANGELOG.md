@@ -1,5 +1,50 @@
 # Changelog
 
+## [Unreleased]
+
+Less traffic to the controller, and fewer failures when its website is open at
+the same time. A SunRiser 10 on WiFi serves one connection at a time, and Home
+Assistant used it for about two seconds of every minute.
+
+### Changed
+
+- Settings are read about every five minutes instead of with every poll. State
+  and weather still follow the poll interval. In a one-hour comparison with
+  recorded data of two SunRiser 10, settings reads fell from 60 to 12, traffic
+  by about 60% and the time the connection was in use, estimated from measured
+  response times, by about 80%. No controller was used for this comparison.
+- Settings are read earlier when they may have changed: after a change from Home
+  Assistant, a restart, new firmware, a restored backup, a factory reset or an
+  outage, and when a new temperature probe or another weather program appears.
+- Unused channels cost one setting per read instead of ten.
+- The Day Planner card reads only the schedules in use. Several cards share one
+  read, and a dashboard in the background waits until it is visible again.
+- Reads that find the controller busy are repeated up to three times, after about
+  0.5, 1 and 2 seconds. A controller that is off is still reported as
+  disconnected at the first failed poll and unavailable after three.
+
+### Fixed
+
+- A command, changed setting, reboot or factory reset could be sent a second time
+  when the connection was lost before the answer, because the HTTP library
+  repeats such requests by itself. They are now sent once, and report an error.
+- A request could open its connection before the previous one was closed, and be
+  turned away by the controller.
+- A command to a channel that was changed from a light to a switch or the reverse,
+  or is no longer in use, is refused instead of sent. The same applies to its
+  manager, fixed value and maintenance settings. The channel is checked first if
+  its settings are more than a minute old.
+
+### Upgrade
+
+- No settings to change. Entities, their identities and all actions stay the
+  same.
+- A change made in the controller's own interface can take about five minutes to
+  appear, instead of one poll. Use the `homeassistant.update_entity` action on any
+  entity of the controller to see it at once.
+- An action can report a connection error where the automatic repeat used to hide
+  it. The controller may have carried it out: check the state before repeating it.
+
 ## [2.4.0-feature-firmware-1.008-beta.3] - 2026-12-22
 
 Support for the Rust build of firmware 1.008. Everything in beta 2 is included.

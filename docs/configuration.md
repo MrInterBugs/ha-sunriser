@@ -13,7 +13,7 @@ After setup, go to **Settings -> Devices & Services -> SunRiser -> Configure** t
 
 | Option | Description | Range / Format | Default |
 |--------|-------------|----------------|---------|
-| Poll interval | How often HA refreshes state, weather, and configuration | {{ cfg.scan_interval_min }}-{{ cfg.scan_interval_max }} s | {{ cfg.default_scan_interval }} s |
+| Poll interval | How often HA refreshes state and weather; [settings](#how-polling-works) are read less often | {{ cfg.scan_interval_min }}-{{ cfg.scan_interval_max }} s | {{ cfg.default_scan_interval }} s |
 | Scheduled daily reboot | Optionally reboot the controller once a day | on / off | off |
 | Scheduled reboot time | Time of day to reboot (24-hour format) | HH:MM | {{ cfg.default_reboot_time }} |
 
@@ -21,9 +21,26 @@ Changing any option reloads the integration automatically - no restart required.
 
 ## How polling works
 
-Each poll reads state, weather, and configuration consecutively. Channel changes, new temperature probes, firmware changes, and weather program names are refreshed every {{ cfg.default_scan_interval }} seconds by default. New temperature sensors appear only after their names, units, and decimal scaling have loaded; failed metadata reads are retried on the next poll.
+Each poll reads state and weather: outputs, temperatures, modes and current weather effects. These take the controller about a tenth of a second.
 
-The Day Planner card requests a fresh read-only schedule snapshot on each card refresh, including program details needed for weekly curves. Its refresh interval controls these additional reads independently of the regular coordinator poll interval. It makes no controller writes.
+The settings behind the entities, such as channel names, types, managers and maintenance levels, take one to two seconds. A SunRiser 10 on WiFi serves one connection at a time, so its website has to wait meanwhile. Settings are therefore read about every {{ cfg.settings_interval // 60 }} minutes, or with every poll if the poll interval is longer. They are also read:
+
+- with the next poll after Home Assistant changed them, restored a backup or reset the controller to factory settings
+- with the next poll after the controller restarted, its firmware changed, or three or more polls in a row failed
+- with the same poll that finds a new temperature probe or a channel with another weather program
+- before a light or switch command, or a change to a channel's manager, fixed value or maintenance settings, for that channel, if they are older than a minute
+
+A change made in the controller's own interface therefore appears within about {{ cfg.settings_interval // 60 }} minutes. To see it at once, use the `homeassistant.update_entity` action on any entity of the controller, or reload the integration.
+
+If that check finds that the channel was turned from a light into a switch, or the reverse, or is no longer used, the command or change is refused with an error instead of being sent.
+
+New temperature sensors appear only after their names, units, and decimal scaling have loaded; failed reads are retried on the next poll.
+
+### When the controller is busy
+
+If the website or another client is using the only connection, Home Assistant repeats a read up to three times, after about 0.5, 1 and 2 seconds. The number of repeats is limited, so a controller that is switched off is still reported as disconnected at the first failed poll and unavailable after {{ cfg.failure_grace }}.
+
+Commands and changed settings are never repeated, because the controller may have carried them out even if its answer was lost. The action reports an error instead; check the state before trying again.
 
 ## Entity types
 
@@ -37,7 +54,7 @@ The Day Planner card requests a fresh read-only schedule snapshot on each card r
 | `binary_sensor` | Always - device connectivity (derived from last state poll); firmware 1.008 adds Lighting Preview and Firmware Update Available | |
 | `button` | Always - Reboot | |
 
-Channels where `pwm#X#color` is empty are unused and produce no entities. To activate a channel, log into the SunRiser web UI and assign a colour to it - the integration will pick it up automatically on the next poll.
+Channels where `pwm#X#color` is empty are unused and produce no entities. To activate a channel, log into the SunRiser web UI and assign a colour to it - the integration will pick it up automatically within about {{ cfg.settings_interval // 60 }} minutes.
 
 A temperature probe that the controller no longer reports becomes `unknown`. The
 controller itself keeps the last reading for up to about two minutes after a probe
@@ -56,7 +73,7 @@ is unplugged. The entity recovers when the probe returns.
 | WiFi MAC address and status LED options (SunRiser 10) | - | - | yes |
 
 Entities for a newer firmware are added on the first poll after the controller
-has been updated. They become unavailable if it is downgraded.
+has been updated and restarted. They become unavailable if it is downgraded.
 
 The Rust build of 1.008 has the same features as 1.008. Firmware Version and the
 device page show `1.008-rust` for it, as the controller reports in its HTTP
@@ -75,7 +92,7 @@ refresh_interval: 300
 | Setting | Description | Default |
 |---|---|---|
 | `title` | Card heading | `Day Planner` |
-| `refresh_interval` | Seconds between fresh schedule reads and graph updates; at least 1 | `300` |
+| `refresh_interval` | Seconds between schedule reads and graph updates; at least 1. A dashboard in the background waits until it is visible again | `300` |
 | `device_id` | HA device ID of the SunRiser controller; required when more than one is loaded | The only loaded controller |
 | `channels` | Map of PWM channel numbers to display labels | Controller channel names |
 
@@ -92,8 +109,9 @@ channels:
 To find the device ID, select the controller in **Developer Tools -> Actions** for a SunRiser action and switch to YAML to copy `data.device_id`.
 
 The card is a compact, read-only graph of the selected daily/weekly schedules.
-See [Schedule graph](#schedule-graph) below for details. Program details are read
-on demand without increasing the coordinator polling rate.
+See [Schedule graph](#schedule-graph) below for details. Only the schedules in use
+are read, separately from the regular polls. Cards that refresh within a few
+seconds of each other share one read.
 
 ## Maintenance and blackout (firmware 1.006+)
 
@@ -136,8 +154,9 @@ hardware validation.
 Enable the optional **Weather Profile** select for each channel in the device's
 entity settings. Select an existing profile or **None**. Names include the profile
 ID so identically named profiles remain distinguishable. Renaming a profile does
-not change the entity identity. Changes in the vendor interface appear after a
-successful poll. A missing assigned profile is shown explicitly until reassigned.
+not change the entity identity. Another profile assigned in the vendor interface
+appears after a successful poll; renamed and new profiles within about
+{{ cfg.settings_interval // 60 }} minutes. A missing assigned profile is shown explicitly until reassigned.
 
 This changes only the channel assignment. Create profiles and edit their shared
 cloud/rain/thunder/moon settings in the vendor interface; no storm commands are

@@ -4,17 +4,47 @@ The `SunRiserCoordinator` owns the HTTP session, maintains the device configurat
 
 ## Polling strategy
 
-Every poll performs these requests sequentially, without artificial delays:
+Every poll performs these requests, one after another:
 
 1. `GET /state` - current channel values, uptime, and temperature readings.
 2. `GET /weather` - current weather simulation state.
-3. `POST /` - firmware identity, channel configuration, sensor metadata, and weather program names in a single MessagePack request.
+3. `POST /`, only when settings are due - firmware identity, channel configuration, sensor metadata, and weather program names.
 
-The configured poll interval defaults to {{ cfg.default_scan_interval }} seconds. The HTTP session reuses connections. Configuration reads through cache publication and configuration writes share a lock to preserve ordering; unrelated requests are not globally serialized. Successful configuration writes update the cache and notify entity listeners immediately.
+The configured poll interval defaults to {{ cfg.default_scan_interval }} seconds.
+
+## Settings
+
+The coordinator remembers when it read each setting. All settings behind the entities are read together once they are about {{ cfg.settings_interval }} seconds old (a whole number of polls). Otherwise a poll reads only those without a time, usually none.
+
+These events remove the time of settings, so that the next poll reads them:
+
+| Event | Settings |
+|---|---|
+| Setting written, successfully or not | The written ones |
+| Direct value for a channel with a fixed value, which the controller stores | Its fixed value |
+| Another weather program in `GET /weather` | The channel's assignment and the profile list |
+| New probe or weather program | Its name and scaling, never read before |
+| Uptime that does not continue the last one, firmware change, recovery after {{ cfg.failure_grace }} failed polls, restore or factory reset by Home Assistant, `homeassistant.update_entity` | All |
+
+If a channel's color changed, everything about that channel is read again before anything is published. A read that was already under way when such an event happened does not count as newer than the event.
+
+Actions do not rely on old settings:
+
+- A light or switch command, and a new manager, fixed value or maintenance setting of a channel, first reads the channel's type and use if they are more than a minute old, and is refused if they changed. If that read gets no answer, the last known values are used.
+- `async_get_dayplanner()` does the same for the markers it returns.
+- `async_get_weekplanner()` and weather profile assignment always read what they need.
+
+Configuration reads through cache publication and configuration writes share a lock to preserve ordering. Successful configuration writes update the cache and notify entity listeners immediately.
+
+## Requests
+
+All requests share one lock and use one connection each, closed before the next one opens. Reads without side effects (`GET /ok`, `/state`, `/weather`, `/firmware.mp`, `/bootload.mp`, `/log`, `/errors`, and `POST /`) are repeated up to three times, after 0.5, 1 and 2 seconds with 30% jitter, if the connection was refused or lost, or the controller answered 503. At most five repeats are made in 30 seconds over all reads. Timeouts, other HTTP errors and unusable answers are not repeated.
+
+`PUT`, `DELETE`, `GET /reboot`, `GET /backup` and `GET /factorybackup` are sent once. aiohttp itself would send `GET`, `PUT` and `DELETE` a second time after a lost connection; the session prevents that.
 
 ## Schedule graph reads
 
-`async_get_planning()` reads a fresh channel/schedule snapshot under the configuration lock, then reads named program markers when a program library exists. The card calls it at its own refresh interval; these additional reads do not change the normal polling schedule. The response resolves today's weekly program using the controller timezone and fallback assignment. It performs no writes.
+`async_get_planning()` reads the channels in use and the schedule each of them follows today: day planner markers, a fixed value, or the weekly program for the day. Settings read within the last 10 seconds are not read again, so that several cards share one answer. The card calls it at its own refresh interval; these additional reads do not change the normal polling schedule. The response resolves today's weekly program using the controller timezone and fallback assignment. It performs no writes.
 
 ## Setup
 
@@ -28,7 +58,7 @@ Daily reboot is opt-in (default: off). Existing explicit `scheduled_reboot` sett
 
 State failures retain the previous snapshot until the failure count reaches {{ cfg.failure_grace }}. The connectivity sensor reports the failed state request immediately; other entities become unavailable on the {{ cfg.failure_grace }}th failure, and a controller-specific repair issue is raised. Only a successful state read establishes recovery. Failed state reads skip weather, configuration, and DST requests for that poll.
 
-After startup, failed weather or configuration reads retain their cached values and are retried next poll. New temperature entities wait for their scaling metadata. Legacy DST synchronization runs after successful state and configuration reads; failed writes are retried on the next successful poll without replacing state polling. Firmware 1.006+ handles DST itself and receives no HA DST writes.
+After startup, failed weather or configuration reads retain their cached values and are retried next poll. A failed read of the settings publishes none of them. New temperature entities wait for their scaling metadata. Legacy DST synchronization runs after successful state and configuration reads; failed writes are retried on the next successful poll without replacing state polling. Firmware 1.006+ handles DST itself and receives no HA DST writes.
 
 ## Reference
 

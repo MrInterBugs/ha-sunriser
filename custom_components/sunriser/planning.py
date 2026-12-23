@@ -88,6 +88,12 @@ def assignments(value: Any) -> list[int]:
     return [v or 0 for v in value]
 
 
+def program_today(value: Any, day: int | None) -> int | None:
+    """The program a weekly planner runs today; 0 when it has none."""
+    week = assignments(value)
+    return (week[day] or week[7]) if day is not None else None
+
+
 def weekday(config: dict[str, Any], now: datetime) -> int | None:
     """Resolve today using controller time settings, never the browser timezone."""
     tz = config.get("tz")

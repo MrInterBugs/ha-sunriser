@@ -673,10 +673,11 @@ async def test_async_get_log_returns_text(coord: SunRiserCoordinator) -> None:
 async def test_async_get_dayplanner_parses_flat_array(
     coord: SunRiserCoordinator,
 ) -> None:
-    """Flat [daymin, percent, ...] array in config cache is converted to sorted marker dicts."""
+    """Flat [daymin, percent, ...] array is converted to sorted marker dicts."""
     # 08:00 -> 480 mins, 20:30 -> 1230 mins
-    coord.config["dayplanner#marker#1"] = [1230, 75, 480, 50]
-    result = await coord.async_get_dayplanner(1)
+    with controller_http() as m:
+        m.answer_config({"dayplanner#marker#1": [1230, 75, 480, 50]})
+        result = await coord.async_get_dayplanner(1)
 
     assert result == [
         {"time": "08:00", "percent": 50},
@@ -699,8 +700,9 @@ async def test_async_get_dayplanner_skips_none_entries(
     coord: SunRiserCoordinator,
 ) -> None:
     """None values in the flat marker array are silently skipped (device quirk)."""
-    coord.config["dayplanner#marker#3"] = [None, 50, 480, None, 600, 75]
-    result = await coord.async_get_dayplanner(3)
+    with controller_http() as m:
+        m.answer_config({"dayplanner#marker#3": [None, 50, 480, None, 600, 75]})
+        result = await coord.async_get_dayplanner(3)
 
     assert result == [{"time": "10:00", "percent": 75}]
 
