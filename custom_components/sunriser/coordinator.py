@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Callable
-from datetime import datetime, timedelta
+import re
+import time
+from collections.abc import Awaitable, Callable, Iterable
+from datetime import date, datetime, timedelta
+from itertools import zip_longest
 from typing import Any, Literal, TypedDict
 
 import aiohttp
@@ -26,8 +29,23 @@ from homeassistant.helpers.issue_registry import (
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from . import planning
-from .responses import InvalidResponse, decode_config, decode_state, decode_weather
+from . import planning, settings
+from .responses import (
+    InvalidResponse,
+    decode_config,
+    decode_state,
+    decode_weather,
+    decode_wifi_mac,
+)
+from .retry import (
+    BusyError,
+    NotSentError,
+    RetryBudget,
+    async_retry_read,
+    async_send_when_free,
+    is_transient,
+    single_attempt,
+)
 
 from .const import (
     COLOR_NAMES,
@@ -38,11 +56,13 @@ from .const import (
     DEFAULT_REBOOT_TIME,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MANAGER_FIXED,
     PWM_MAX,
 )
 
 _LOGGER = logging.getLogger(__name__)
 _READ_ERRORS = (aiohttp.ClientError, TimeoutError, InvalidResponse)
+_MSGPACK = {"Content-Type": "application/x-msgpack"}
 
 
 class DayplannerMarker(TypedDict):
@@ -50,8 +70,41 @@ class DayplannerMarker(TypedDict):
     percent: int
 
 
+# The controller's HTTP agent names the running build, for example
+# "SunRiser10/1.008-rust (https://github.com/LEDaquaristik/sunriser)".
+_SERVER_VERSION = re.compile(r"SunRiser\d+/(\d+\.\d+(?:-[0-9A-Za-z.]{1,24})?)(?:\s|$)")
+
+
+def _server_version(server: str | None) -> str | None:
+    """The firmware version in a controller's Server header, if it has one."""
+    match = _SERVER_VERSION.match(server or "")
+    return match.group(1) if match else None
+
+
+def _content[T](
+    decode: Callable[[bytes], T],
+) -> Callable[[aiohttp.ClientResponse], Awaitable[T]]:
+    """Decode the body of a successful response."""
+
+    async def read(response: aiohttp.ClientResponse) -> T:
+        response.raise_for_status()
+        return decode(await response.read())
+
+    return read
+
+
+async def _acknowledged(response: aiohttp.ClientResponse) -> None:
+    """Accept a command or a write the controller confirmed."""
+    response.raise_for_status()
+
+
 class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
-    """Coordinator that polls /state and holds device config."""
+    """Coordinator that polls /state and holds device config.
+
+    State and weather are read with every poll. Settings are read again when
+    they are about five minutes old, and earlier when something suggests that
+    they changed: see _async_refresh_config().
+    """
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
@@ -65,8 +118,17 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         self.host: str = entry.data[CONF_HOST]
         self.port: int = entry.data.get(CONF_PORT, DEFAULT_PORT)
 
-        # Device configuration refreshed alongside state and weather.
+        # Last known device configuration, and when each setting was read.
         self.config: dict[str, Any] = {}
+        self._read_times = settings.ReadTimes()
+        # A whole number of polls, so that settings never outlive the interval by
+        # one more poll. Timers may fire slightly early, hence the margin.
+        polls = max(1, self._SETTINGS_INTERVAL // scan_interval)
+        self._settings_max_age: float = polls * scan_interval - self._TIMER_MARGIN
+        # Uptime and local time of the last state read, to notice a restart.
+        self._last_uptime: tuple[float, float] | None = None
+        # Firmware version from the Server header of the last state read.
+        self.reported_version: str | None = None
 
         # Number of consecutive poll failures. Entities only go unavailable
         # after this reaches _FAILURE_GRACE (3 missed check-ins).
@@ -75,9 +137,15 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         self._session: aiohttp.ClientSession | None = None
         self._closed = False
         # Serialize config reads through cache publication with config writes.
-        # Other HTTP requests need no artificial spacing or global lock; the
-        # session's connector sends them one at a time.
         self._config_lock = asyncio.Lock()
+        # The controller serves one WiFi connection at a time, so requests take
+        # turns. Waiting here does not count towards a request's own timeout.
+        self._request_lock = asyncio.Lock()
+        # Commands keep their order while one waits for the controller.
+        self._command_lock = asyncio.Lock()
+        # When a read was last answered, and a command last given up unsent.
+        self._last_answer = self._last_not_sent = -math.inf
+        self._retry_budget = RetryBudget()
         self._last_state_refresh_succeeded = False
         self._last_successful_read: dict[str, datetime] = {}
         self._auxiliary_failures = {"weather": 0, "configuration": 0}
@@ -92,6 +160,12 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
             _bridge.pop(f"{entry.entry_id}_dst_auto_track", False)
         )
         self._last_known_dst: bool | None = None
+
+        # WiFi module address of a SunRiser 10. It never changes, so it is read
+        # once, and only after the optional diagnostic entity asks for it.
+        self.wifi_mac: str | None = None
+        self.wifi_mac_requested = False
+        self._wifi_mac_retry_at: datetime | None = None
 
         self._scheduled_reboot_cancel: Callable[[], None] | None = None
         self._setup_scheduled_reboot(entry)
@@ -113,30 +187,58 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
 
     @property
     def firmware_version(self) -> str | None:
-        """Running firmware, distinct from the saved configuration version."""
-        return self.config.get("factory_version") or None
+        """Running firmware as the controller names it, such as 1.008-rust.
+
+        Only the HTTP agent tells the Rust build of 1.008 apart. Without it, the
+        configuration's factory_version is shown.
+        """
+        return self.reported_version or self.config.get("factory_version") or None
+
+    def _firmware_at_least(self, *minimum: int) -> bool:
+        """Compare the running release; unknown versions fail closed."""
+        return settings.firmware_at_least(self.config, *minimum)
 
     @property
     def firmware_handles_dst(self) -> bool:
         """Firmware 1.006 and later handle DST without HA configuration writes."""
-        try:
-            return tuple(
-                int(part) for part in (self.firmware_version or "").split(".")
-            ) >= (1, 6)
-        except ValueError:
-            return False
+        return self._firmware_at_least(1, 6)
 
     @property
     def supports_maintenance_config(self) -> bool:
         """The maintenance configuration contract was introduced in 1.006."""
-        # Same numeric release boundary as native DST; unknown versions fail closed.
-        return self.firmware_handles_dst
+        return self._firmware_at_least(1, 6)
+
+    @property
+    def supports_daily_logs(self) -> bool:
+        """Firmware 1.007 stores one log per day and serves earlier days."""
+        return self._firmware_at_least(1, 7)
+
+    @property
+    def supports_lighting_preview(self) -> bool:
+        """Fixed-time previews and the update check were introduced in 1.008."""
+        return self._firmware_at_least(1, 8)
+
+    @property
+    def supports_status_led_options(self) -> bool:
+        """Firmware 1.008 on a SunRiser 10, whose status LED shows warnings."""
+        return self._is_sunriser_10(self.data) and self._firmware_at_least(1, 8)
+
+    @staticmethod
+    def _is_sunriser_10(state: dict[str, Any] | None) -> bool:
+        return (state or {}).get("sunriser") == "10"
 
     @property
     def operating_mode(
         self,
-    ) -> Literal["normal", "maintenance", "blackout", "time_lapse"] | None:
-        """Interpret reported state; absent mode fields are not proof of normality."""
+    ) -> (
+        Literal["normal", "maintenance", "blackout", "time_lapse", "lighting_preview"]
+        | None
+    ):
+        """Interpret reported state; absent mode fields are not proof of normality.
+
+        Maintenance and blackout come first: they also drive the outputs while a
+        preview or time-lapse is running underneath.
+        """
         state = self.data or {}
         if state.get("service_mode") is None:
             return None
@@ -144,23 +246,63 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
             if state.get("blackout") is None:
                 return None
             return "blackout" if state["blackout"] else "maintenance"
-        return "time_lapse" if state.get("timewarp") else "normal"
+        if self.preview_minute is not None:
+            return "lighting_preview"
+        return "time_lapse" if self.time_lapse_active else "normal"
+
+    @property
+    def preview_minute(self) -> int | None:
+        """Minute of the controller's day shown by a running fixed-time preview."""
+        return (self.data or {}).get("timewarp_at")
+
+    @property
+    def time_lapse_active(self) -> bool:
+        """A preview also reports ``timewarp``; only ``timewarp_at`` tells it apart."""
+        return bool((self.data or {}).get("timewarp")) and self.preview_minute is None
+
+    @property
+    def preview_ends_at(self) -> datetime | None:
+        """Estimated end of the preview; the controller stops it by itself."""
+        if self.preview_minute is None:
+            return None
+        return self._countdown_end("timewarp_at_left")
 
     @property
     def maintenance_ends_at(self) -> datetime | None:
         """Estimate expiry from the firmware countdown at the last successful read."""
+        if not (self.data or {}).get("service_mode"):
+            return None
+        return self._countdown_end("service_left")
+
+    def _countdown_end(self, key: str) -> datetime | None:
+        """Anchor a countdown to the state read that reported it."""
         state = self.data or {}
-        remaining = state.get("service_left")
+        remaining = state.get(key)
         received_at = state.get("_state_received_at")
         if (
-            not state.get("service_mode")
-            or not isinstance(received_at, datetime)
+            not isinstance(received_at, datetime)
             or not isinstance(remaining, (int, float))
             or not math.isfinite(remaining)
             or remaining <= 0
         ):
             return None
         return received_at + timedelta(seconds=remaining)
+
+    @property
+    def firmware_update_available(self) -> bool | None:
+        """Result of the controller's own update check; None when it is switched off."""
+        if self.config.get("ignoreupgrade", True):
+            return None
+        reported = (self.data or {}).get("firmware_new")
+        return None if reported is None else bool(reported)
+
+    @property
+    def has_thunderstorm_program(self) -> bool:
+        """An assigned weather program includes thunderstorms."""
+        weather: list[dict[str, Any] | None] = (self.data or {}).get("weather") or []
+        return any(
+            channel is not None and "thunder_state" in channel for channel in weather
+        )
 
     async def async_set_maintenance_config(self, key: str, value: int | bool) -> None:
         """Write one verified maintenance field, without replaying any state command."""
@@ -176,19 +318,168 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
     async def async_set_blackout(self, enabled: bool) -> None:
         """Use the firmware's blackout command; it owns fades, exclusions and expiry."""
         self._require_maintenance_support()
-        session = self._get_session()
-        async with session.put(
-            f"{self.base_url}/state",
-            data=msgpack.packb({"blackout": int(enabled)}, use_bin_type=True),
-            headers={"Content-Type": "application/x-msgpack"},
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
-        await self.async_request_refresh()
+        await self._async_put_state({"blackout": int(enabled)})
+        await self.async_request_refresh(with_settings=False)
+
+    async def async_start_lighting_preview(self, minute: int) -> None:
+        """Show the planners at one minute of today for the firmware's ten minutes.
+
+        Starting again moves the preview and restarts its countdown.
+        """
+        self._require_lighting_preview()
+        await self._async_put_state({"timewarp_at": minute})
+        await self.async_request_refresh(with_settings=False)
+
+    async def async_cancel_lighting_preview(self) -> None:
+        """End a running preview and leave a time-lapse alone.
+
+        The firmware has one stop command for both, so the current state is read
+        first instead of trusting the last poll.
+        """
+        self._require_lighting_preview()
+        if (await self.async_get_state()).get("timewarp_at") is not None:
+            await self._async_put_state({"timewarp": 0})
+        await self.async_request_refresh(with_settings=False)
+
+    def _require_lighting_preview(self) -> None:
+        if not self.supports_lighting_preview:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="lighting_preview_unsupported",
+            )
+
+    async def async_set_thunderstorm(self, enabled: bool) -> None:
+        """Start or stop a storm in every program that includes thunderstorms."""
+        self._require_maintenance_support("Thunderstorm control")
+        # The firmware answers OK but ignores a start while its clock is warped.
+        if enabled and (self.data or {}).get("timewarp"):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="thunderstorm_suspended",
+            )
+        await self._async_put_state({"thunder": int(enabled)})
+        await self.async_request_refresh(with_settings=False)
+
+    async def _async_put_state(self, command: dict[str, Any]) -> None:
+        """PUT /state - send one immediate command.
+
+        Flags must be integers 0/1; most reject a MessagePack boolean with a 500.
+        """
+        await self._async_send_once(
+            "PUT",
+            "/state",
+            _acknowledged,
+            body=msgpack.packb(command, use_bin_type=True),
+        )
 
     # ------------------------------------------------------------------
-    # Session
+    # Requests
     # ------------------------------------------------------------------
+
+    async def _async_request[T](
+        self,
+        method: str,
+        path: str,
+        consume: Callable[[aiohttp.ClientResponse], Awaitable[T]],
+        *,
+        body: bytes | None = None,
+        timeout: float = 10,
+    ) -> T:
+        """Send one request, once. The caller holds the request lock."""
+        try:
+            async with self._get_session().request(
+                method,
+                f"{self.base_url}{path}",
+                data=body,
+                headers=None if body is None else _MSGPACK,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as response:
+                return await consume(response)
+        finally:
+            # The connection closes in the next cycle of the event loop. Let
+            # it, or the next request connects first and is turned away.
+            await asyncio.sleep(0)
+
+    async def _async_send_once[T](
+        self,
+        method: str,
+        path: str,
+        consume: Callable[[aiohttp.ClientResponse], Awaitable[T]],
+        *,
+        body: bytes | None = None,
+        timeout: float = 10,
+    ) -> T:
+        """Send a command, a write or a GET with side effects, exactly once.
+
+        After a lost answer nobody knows whether the controller carried it out,
+        so it must not be repeated. It is sent right after a read was answered
+        instead, when no other client has the connection. Reads can be repeated
+        until then; without an answer the command is not sent at all.
+        """
+        now = time.monotonic()
+        # Home Assistant sends the commands of a group one after the other. When
+        # one of them has waited in vain, the next ones only check once.
+        waited_in_vain = now - self._last_not_sent < self._SAME_GROUP
+        give_up_at = now if waited_in_vain else now + self._COMMAND_PATIENCE
+
+        async def send() -> T:
+            async with self._request_lock:
+                await self._async_check_free()
+                return await self._async_request(
+                    method, path, consume, body=body, timeout=timeout
+                )
+
+        async with self._command_lock:
+            try:
+                return await async_send_when_free(
+                    send, lambda: time.monotonic() >= give_up_at
+                )
+            except NotSentError:
+                self._last_not_sent = time.monotonic()
+                raise
+
+    async def _async_check_free(self) -> None:
+        """Raise NotSentError unless the controller has time for a command now.
+
+        Only a SunRiser 10 can be on WiFi, where it serves one connection at a
+        time. GET /ok is its ping, which answers at once and changes nothing.
+        """
+        if (self.data or {}).get("sunriser", "10") != "10":
+            return
+        if time.monotonic() - self._last_answer < self._JUST_ANSWERED:
+            return
+        try:
+            await self._async_request("GET", "/ok", _content(bytes), timeout=5)
+        except (aiohttp.ClientError, TimeoutError) as err:
+            if isinstance(err, aiohttp.ClientError) and is_transient(err):
+                raise BusyError from err
+            if not isinstance(err, aiohttp.ClientResponseError):
+                raise NotSentError from err
+
+    async def _async_read[T](
+        self,
+        method: str,
+        path: str,
+        consume: Callable[[aiohttp.ClientResponse], Awaitable[T]],
+        *,
+        body: bytes | None = None,
+        timeout: float = 10,
+    ) -> T:
+        """Send a request without side effects, repeated while the controller is busy.
+
+        Only for /ok, /state, /weather, /firmware.mp, /bootload.mp, /log, /errors
+        and POST /. Other GET paths restart the controller or write to its card.
+        """
+
+        async def read() -> T:
+            async with self._request_lock:
+                result = await self._async_request(
+                    method, path, consume, body=body, timeout=timeout
+                )
+                self._last_answer = time.monotonic()
+                return result
+
+        return await async_retry_read(read, self._retry_budget, lambda: self._closed)
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._closed:
@@ -202,7 +493,8 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         # "Connection: close" so each response frees it, and queue requests
         # through a single connection instead of opening a second one.
         return aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(force_close=True, limit=1)
+            connector=aiohttp.TCPConnector(force_close=True, limit=1),
+            trace_configs=[single_attempt()],
         )
 
     async def async_close(self) -> None:
@@ -253,16 +545,105 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
 
     async def async_get_config(self, keys: list[str]) -> dict[str, Any]:
         """POST / - read config values for a single batch of keys."""
-        session = self._get_session()
-        body = msgpack.packb(keys, use_bin_type=True)
-        async with session.post(
-            f"{self.base_url}/",
-            data=body,
-            headers={"Content-Type": "application/x-msgpack"},
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
-            return decode_config(await resp.read())
+        return await self._async_read(
+            "POST",
+            "/",
+            _content(decode_config),
+            body=msgpack.packb(keys, use_bin_type=True),
+        )
+
+    async def _async_read_settings(
+        self,
+        wanted: Callable[[dict[str, Any]], Iterable[str]],
+        max_age: float,
+    ) -> bool:
+        """Read the wanted settings that are unread or too old, then publish them.
+
+        Returns whether anything was read. The caller holds the config lock.
+
+        ``wanted`` names the settings for a given configuration. It is asked again
+        after each answer, because an answer can bring up more of them: a channel
+        that was put into use, a newer firmware, another weekly program. All
+        answers are published together, so no entity is created from a channel
+        whose type is not known yet. After a failure nothing is published, and
+        what was read counts as unread, so that the next poll reads it again.
+        """
+        revision = self._read_times.revision
+        fresh: dict[str, Any] = {}
+        read_at: dict[str, float] = {}
+        while True:
+            view = {**self.config, **fresh}
+            candidates = [
+                *self._read_times.due(wanted(view), max_age),
+                *settings.reassigned_channel_keys(self.config, view, read_at),
+            ]
+            keys = [key for key in dict.fromkeys(candidates) if key not in read_at]
+            if not keys:
+                break
+            started = time.monotonic()
+            try:
+                fresh.update(await self.async_get_config(keys))
+            except _READ_ERRORS:
+                self._read_times.forget(*read_at)
+                raise
+            read_at.update(dict.fromkeys(keys, started))
+        if not read_at:
+            return False
+        if revision == self._read_times.revision:
+            self._read_times.mark(read_at)
+        self._publish_config(fresh)
+        return True
+
+    async def _async_read_settings_now(
+        self, wanted: Callable[[dict[str, Any]], Iterable[str]], max_age: float
+    ) -> None:
+        """Read settings between two polls and show the entities what changed."""
+        if not self._read_times.due(wanted(self.config), max_age):
+            return
+        async with self._config_lock:
+            before = {**self.config, "time": None}  # The controller's clock.
+            await self._async_read_settings(wanted, max_age)
+            changed = {**self.config, "time": None} != before
+        if changed:
+            self.async_update_listeners()
+
+    async def async_confirm_channel(
+        self, channel: int, *, onoff: bool | None = None
+    ) -> None:
+        """Check a channel's settings before sending it something based on them.
+
+        Someone may have connected something else to the channel, or changed how
+        it dims, since they were read. Without an answer the last known settings
+        are used, as they are for a command right after a poll. ``onoff`` is the
+        type the caller needs; without it, the type must not have changed.
+        """
+        prefix = f"pwm#{channel}#"
+        keys = (f"{prefix}color", f"{prefix}onoff", f"{prefix}manager", "oldfade")
+        expected = self.pwm_is_onoff(channel) if onoff is None else onoff
+        latest = self.config
+
+        def wanted(view: dict[str, Any]) -> Iterable[str]:
+            nonlocal latest
+            latest = view  # Includes answers that are not published yet.
+            return keys
+
+        incomplete = False
+        try:
+            await self._async_read_settings_now(wanted, self._COMMAND_MAX_AGE)
+        except _READ_ERRORS as err:
+            _LOGGER.debug("Could not check channel %d before use: %s", channel, err)
+            # The first answer may have shown a change whose details are missing.
+            incomplete = any(latest.get(key) != self.config.get(key) for key in keys)
+        if (
+            incomplete
+            or self.pwm_is_unused(channel)
+            or self.pwm_is_onoff(channel) != expected
+        ):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="channel_changed",
+                translation_placeholders={"channel": str(channel)},
+            )
 
     async def async_set_config(self, params: dict[str, Any]) -> None:
         """PUT / - write config key/value pairs.
@@ -279,16 +660,17 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         factory_version = self.config.get("factory_version")
         if factory_version:
             payload["save_version"] = factory_version
-        session = self._get_session()
-        body = msgpack.packb(payload, use_bin_type=True)
-        async with session.put(
-            f"{self.base_url}/",
-            data=body,
-            headers={"Content-Type": "application/x-msgpack"},
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
-
+        try:
+            await self._async_send_once(
+                "PUT",
+                "/",
+                _acknowledged,
+                body=msgpack.packb(payload, use_bin_type=True),
+            )
+        finally:
+            # Read them back with the next poll. A write that failed on the way
+            # may still have been stored, in part or completely.
+            self._read_times.forget(*payload)
         self.update_config_cache(payload)
 
     async def async_set_weather_profile(self, channel: int, profile_id: int) -> None:
@@ -310,74 +692,54 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
             await self._async_write_config({f"pwm#{channel}#weather": profile_id})
             self.update_config_cache({"weather#web": fresh.get("weather#web")})
 
-    async def _async_planning_snapshot(self) -> dict[str, Any]:
-        """Read the program library only when the card needs it."""
-        keys = ["pwm_count", "programs#web", "tz", "gmtoff", "summertime"]
-        for channel in range(1, self.pwm_count + 1):
-            keys.extend(
-                [
-                    f"pwm#{channel}#{field}"
-                    for field in ("name", "color", "manager", "fixed")
-                ]
-            )
-            keys.extend(
-                [f"dayplanner#marker#{channel}", f"weekplanner#programs#{channel}"]
-            )
-        config = await self.async_get_config(keys)
-        library = planning.profiles(config.get("programs#web"))
-        program_keys = [
-            f"programs#setup#{p['id']}#{field}"
-            for p in library
-            for field in ("marker", "deleted")
-        ]
-        details = await self.async_get_config(program_keys) if program_keys else {}
-        programs: list[dict[str, Any]] = []
-        for profile in library:
-            pid = profile["id"]
-            if details.get(f"programs#setup#{pid}#deleted"):
-                continue
-            curve = planning.markers(details.get(f"programs#setup#{pid}#marker"))
-            programs.append(
-                {
-                    **profile,
-                    "markers": curve,
-                }
-            )
-        by_id = {p["id"]: p for p in programs}
-        day = planning.weekday(config, dt_util.utcnow())
+    def _planning_snapshot(self, day: int | None) -> dict[str, Any]:
+        """Today's schedule of every channel in use, from the settings just read."""
+        library = {
+            profile["id"]: profile["name"]
+            for profile in planning.profiles(self.config.get("programs#web"))
+        }
         channels: list[dict[str, Any]] = []
-        for channel in range(
-            1, min(config.get("pwm_count") or self.pwm_count, self.pwm_count) + 1
-        ):
-            if not config.get(f"pwm#{channel}#color"):
+        for channel in range(1, self.pwm_count + 1):
+            if self.pwm_is_unused(channel):
                 continue
-            manager = config.get(f"pwm#{channel}#manager") or 0
-            daily = planning.markers(config.get(f"dayplanner#marker#{channel}"))
-            week = planning.assignments(config.get(f"weekplanner#programs#{channel}"))
-            active_id = (week[day] or week[7]) if day is not None else None
-            active = by_id.get(active_id)
-            name = config.get(f"pwm#{channel}#name") or self.pwm_name(channel)
+            manager = self.pwm_manager(channel)
+            program: int | None = None
+            program_name: str | None = None
+            curve: list[dict[str, Any]] = []
+            if manager == 1:
+                curve = planning.markers(
+                    self.config.get(f"dayplanner#marker#{channel}")
+                )
+            elif manager == 2:
+                program = planning.program_today(
+                    self.config.get(f"weekplanner#programs#{channel}"), day
+                )
+                setup = f"programs#setup#{program}"
+                if program in library and not self.config.get(f"{setup}#deleted"):
+                    program_name = library[program]
+                    curve = planning.markers(self.config.get(f"{setup}#marker"))
             channels.append(
                 {
                     "pwm": channel,
-                    "name": name,
-                    "color_id": config[f"pwm#{channel}#color"],
+                    "name": self.pwm_name(channel),
+                    "color_id": self.config[f"pwm#{channel}#color"],
                     "manager": manager,
-                    "markers": (
-                        daily
-                        if manager == 1
-                        else (active["markers"] if manager == 2 and active else [])
-                    ),
-                    "program_id": active_id if manager == 2 else None,
-                    "program_name": active["name"] if manager == 2 and active else None,
-                    "fixed": config.get(f"pwm#{channel}#fixed") or 0,
+                    "markers": curve,
+                    "program_id": program,
+                    "program_name": program_name,
+                    "fixed": self.config.get(f"pwm#{channel}#fixed") or 0,
                 }
             )
         return {"channels": channels, "weekday": day}
 
     async def async_get_planning(self) -> dict[str, Any]:
-        async with self._config_lock:
-            return await self._async_planning_snapshot()
+        """Schedules for the Day Planner card, shared by cards that ask together."""
+        now = dt_util.utcnow()
+        await self._async_read_settings_now(
+            lambda config: settings.planning_keys(config, self.pwm_count, now),
+            self._PLANNING_MAX_AGE,
+        )
+        return self._planning_snapshot(planning.weekday(self.config, now))
 
     @callback
     def update_config_cache(self, params: dict[str, Any]) -> None:
@@ -387,13 +749,16 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
 
     async def async_get_state(self) -> dict[str, Any]:
         """GET /state - returns PWM values, sensor readings, uptime, etc."""
-        session = self._get_session()
-        async with session.get(
-            f"{self.base_url}/state",
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
-            return decode_state(await resp.read())
+
+        async def consume(response: aiohttp.ClientResponse) -> dict[str, Any]:
+            state = await _content(decode_state)(response)
+            version = _server_version(response.headers.get("Server"))
+            if self.reported_version not in (None, version):
+                self._read_times.forget_all()
+            self.reported_version = version
+            return state
+
+        return await self._async_read("GET", "/state", consume)
 
     async def async_get_weather(self) -> list[Any]:
         """GET /weather - returns per-channel weather simulation state.
@@ -402,15 +767,14 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         entry per PWM channel.  Each entry is either None (no weather program
         assigned) or a dict with keys such as weather_program_id, clouds_state,
         cloudticks, clouds_next_state_tick, rainfront_start, rainfront_length,
-        rainmins, rain_next_tick, moon_state, moon_next_state_tick.
+        rainmins, rain_next_tick, moon_state, moon_next_state_tick. Firmware
+        1.008 adds clouds_dim and clouds_dim_max.
+
+        rainfront_start is non-zero exactly while a rain front is running.
+        rainmins and cloudticks are the day's budget (the whole budget since
+        1.007, what is left of it before) and say nothing about current weather.
         """
-        session = self._get_session()
-        async with session.get(
-            f"{self.base_url}/weather",
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
-            return decode_weather(await resp.read())
+        return await self._async_read("GET", "/weather", _content(decode_weather))
 
     async def async_set_service_mode(self, enabled: bool) -> None:
         """PUT /state - enable or disable maintenance mode.
@@ -420,33 +784,16 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         (except channels with pwm#X#nomaint = true).
         When disabled it stores 0.
         """
-        session = self._get_session()
-        # Device expects integer 1/0 - msgpack boolean True causes a 500.
-        body = msgpack.packb({"service_mode": 1 if enabled else 0}, use_bin_type=True)
-        async with session.put(
-            f"{self.base_url}/state",
-            data=body,
-            headers={"Content-Type": "application/x-msgpack"},
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
+        await self._async_put_state({"service_mode": int(enabled)})
 
     async def async_set_timewarp(self, enabled: bool) -> None:
         """PUT /state - activate or deactivate time-lapse (timewarp) mode.
 
         When active the device runs the day/week planner at ~1800x speed.
-        Weather simulation is suspended while time-lapse is active.
-        Device expects integer 1/0 - msgpack boolean causes a 500.
+        Weather simulation is suspended while time-lapse is active. Both
+        commands also end a fixed-time preview.
         """
-        session = self._get_session()
-        body = msgpack.packb({"timewarp": 1 if enabled else 0}, use_bin_type=True)
-        async with session.put(
-            f"{self.base_url}/state",
-            data=body,
-            headers={"Content-Type": "application/x-msgpack"},
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
+        await self._async_put_state({"timewarp": int(enabled)})
 
     async def async_set_dst_auto_track(self, enabled: bool) -> None:
         """Enable legacy DST tracking and synchronize immediately when enabled."""
@@ -465,8 +812,13 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         if is_dst == self._last_known_dst:
             return
         try:
+            await self._async_read_settings_now(
+                lambda _: ["factory_version"], self._COMMAND_MAX_AGE
+            )
+            if self.firmware_handles_dst:
+                return
             await self.async_set_config({"summertime": 1 if is_dst else 0})
-        except (aiohttp.ClientError, TimeoutError) as err:
+        except _READ_ERRORS as err:
             _LOGGER.warning("Could not sync DST to device: %s", err)
         else:
             self._last_known_dst = is_dst
@@ -478,126 +830,127 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         control after ~1 minute. Use async_set_config with dayplanner keys
         for persistent changes.
         """
-        session = self._get_session()
-        body = msgpack.packb({"pwms": pwm_values}, use_bin_type=True)
-        async with session.put(
-            f"{self.base_url}/state",
-            data=body,
-            headers={"Content-Type": "application/x-msgpack"},
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
+        try:
+            await self._async_put_state({"pwms": pwm_values})
+        finally:
+            # In fixed mode the controller stores the value as pwm#X#fixed.
+            self._read_times.forget(
+                *(
+                    f"pwm#{channel}#fixed"
+                    for channel in pwm_values
+                    if self.pwm_manager(int(channel)) == MANAGER_FIXED
+                )
+            )
 
     async def async_check_ok(self) -> bool:
         """GET /ok - returns True if device responds with 'OK'."""
-        session = self._get_session()
         try:
-            async with session.get(
-                f"{self.base_url}/ok",
-                timeout=aiohttp.ClientTimeout(total=5),
-            ) as resp:
-                return resp.status == 200 and (await resp.text()).strip() == "OK"
+            body = await self._async_read("GET", "/ok", _content(bytes), timeout=5)
+            return body.strip() == b"OK"
         except Exception:
             return False
 
     async def async_reboot(self) -> None:
         """GET /reboot - initiate a device reboot."""
-        session = self._get_session()
-        async with session.get(
-            f"{self.base_url}/reboot",
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
+        await self._async_send_once("GET", "/reboot", _acknowledged)
 
     async def async_get_factory_backup(self) -> bytes:
-        """GET /factorybackup - download configuration preserved by a factory reset."""
-        session = self._get_session()
-        async with session.get(
-            f"{self.base_url}/factorybackup",
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as resp:
-            resp.raise_for_status()
-            return await resp.read()
+        """GET /factorybackup - download configuration preserved by a factory reset.
+
+        The controller writes the file before it sends it: not repeated.
+        """
+        return await self._async_send_once(
+            "GET", "/factorybackup", _content(bytes), timeout=30
+        )
 
     async def async_get_firmware(self) -> bytes:
         """GET /firmware.mp - download firmware info as msgpack bytes."""
-        session = self._get_session()
-        async with session.get(
-            f"{self.base_url}/firmware.mp",
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as resp:
-            resp.raise_for_status()
-            return await resp.read()
+        return await self._async_read(
+            "GET", "/firmware.mp", _content(bytes), timeout=30
+        )
 
     async def async_get_bootload(self) -> bytes:
         """GET /bootload.mp - download bootloader info as msgpack bytes."""
-        session = self._get_session()
-        async with session.get(
-            f"{self.base_url}/bootload.mp",
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as resp:
-            resp.raise_for_status()
-            return await resp.read()
+        return await self._async_read(
+            "GET", "/bootload.mp", _content(bytes), timeout=30
+        )
 
     async def async_factory_reset(self) -> None:
-        """DELETE / - reset all device configuration to factory defaults."""
-        session = self._get_session()
-        async with session.delete(
-            f"{self.base_url}/",
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
+        """DELETE / - reset all device configuration to factory defaults.
+
+        The controller keeps running, so nothing else tells that every setting
+        changed.
+        """
+        try:
+            await self._async_send_once("DELETE", "/", _acknowledged)
+        finally:
+            self._read_times.forget_all()
 
     async def async_get_backup(self) -> bytes:
-        """GET /backup - download complete device configuration as msgpack bytes."""
-        session = self._get_session()
-        async with session.get(
-            f"{self.base_url}/backup",
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as resp:
-            resp.raise_for_status()
-            return await resp.read()
+        """GET /backup - download complete device configuration as msgpack bytes.
+
+        The controller writes the file before it sends it: not repeated.
+        """
+        return await self._async_send_once(
+            "GET", "/backup", _content(bytes), timeout=30
+        )
 
     async def async_restore(self, data: bytes) -> None:
         """PUT /restore - restore device configuration from msgpack backup bytes.
 
-        Unlike PUT /, this triggers a deeper device restart after applying config.
+        Since firmware 1.007 the controller restarts after applying it.
         """
-        session = self._get_session()
-        async with session.put(
-            f"{self.base_url}/restore",
-            data=data,
-            headers={"Content-Type": "application/x-msgpack"},
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as resp:
-            resp.raise_for_status()
+        try:
+            await self._async_send_once(
+                "PUT", "/restore", _acknowledged, body=data, timeout=30
+            )
+        finally:
+            self._read_times.forget_all()
 
-    async def async_get_errors(self) -> str:
-        """GET /errors - retrieve the device error log."""
-        session = self._get_session()
-        async with session.get(
-            f"{self.base_url}/errors",
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
-            return await resp.text()
+    async def async_get_errors(self, day: date | None = None) -> str:
+        """GET /errors - retrieve the error log, or an earlier day's (1.007+)."""
+        return await self._async_get_log_text("errors", day)
 
-    async def async_get_log(self) -> str:
-        """GET /log - retrieve the device diagnostic log."""
-        session = self._get_session()
-        async with session.get(
-            f"{self.base_url}/log",
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            resp.raise_for_status()
-            return await resp.text()
+    async def async_get_log(self, day: date | None = None) -> str:
+        """GET /log - retrieve the diagnostic log, or an earlier day's (1.007+)."""
+        return await self._async_get_log_text("log", day)
+
+    async def _async_get_log_text(self, name: str, day: date | None) -> str:
+        """Read a log; a file the controller has not created yet is an empty log.
+
+        Since firmware 1.007 the plain paths return today's file only, so a day
+        without errors answers 404.
+        """
+        path = name
+        if day is not None:
+            if not self.supports_daily_logs:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="daily_logs_unsupported",
+                )
+            path = f"{name}/{day:%Y%m%d}"
+
+        async def consume(response: aiohttp.ClientResponse) -> str:
+            if response.status == 404:
+                return ""
+            response.raise_for_status()
+            return await response.text()
+
+        return await self._async_read("GET", f"/{path}", consume)
 
     async def async_get_dayplanner(self, pwm: int) -> list[DayplannerMarker]:
-        """Read the dayplanner schedule for a PWM channel from the config cache.
+        """The dayplanner schedule of a PWM channel, read again if it is a minute old.
+
+        Without an answer from the controller the last known schedule is returned.
 
         Returns a list of markers in the form [{"time": "HH:MM", "percent": N}, ...],
         sorted by time. Returns an empty list if no schedule is set.
         """
+        keys = (f"dayplanner#marker#{pwm}", f"pwm#{pwm}#name", f"pwm#{pwm}#color")
+        try:
+            await self._async_read_settings_now(lambda _: keys, self._COMMAND_MAX_AGE)
+        except _READ_ERRORS as err:
+            _LOGGER.debug("Could not read the day planner of channel %d: %s", pwm, err)
         flat: list[Any] = self.config.get(f"dayplanner#marker#{pwm}") or []
         markers: list[DayplannerMarker] = []
         for i in range(0, len(flat) - 1, 2):
@@ -631,8 +984,10 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         Day order matches the device: sunday(0)..saturday(6), default(7).
         'default' is the fallback program used on days with no explicit assignment.
         """
-        result = await self.async_get_config([f"weekplanner#programs#{pwm}"])
-        flat: list[Any] = result.get(f"weekplanner#programs#{pwm}") or []
+        programs = f"weekplanner#programs#{pwm}"
+        keys = (programs, f"pwm#{pwm}#name", f"pwm#{pwm}#color")
+        await self._async_read_settings_now(lambda _: keys, 0)
+        flat: list[Any] = self.config.get(programs) or []
         return {
             day: (int(flat[i]) if i < len(flat) and flat[i] is not None else None)
             for i, day in enumerate(self._WEEK_DAYS)
@@ -661,15 +1016,7 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
             flat.extend([h * 60 + mn, int(m["percent"])])
         await self.async_set_config({f"dayplanner#marker#{pwm}": flat})
 
-    _BASE_CONFIG_KEYS: list[str] = [
-        "name",
-        "model",
-        "model_id",
-        "pwm_count",
-        "hostname",
-        "factory_version",
-        "save_version",
-    ]
+    _BASE_CONFIG_KEYS: list[str] = list(settings.BASE_KEYS)
 
     # ------------------------------------------------------------------
     # Setup
@@ -678,13 +1025,17 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
     async def async_load_device_config(self) -> None:
         """Read the controller identity and channel count during setup."""
         async with self._config_lock:
-            self._apply_config(await self.async_get_config(self._BASE_CONFIG_KEYS))
+            await self._async_read_settings(lambda _: self._BASE_CONFIG_KEYS, 0)
+        self._auxiliary_read_succeeded("configuration")
 
     @callback
-    def _apply_config(self, fresh: dict[str, Any]) -> None:
+    def _publish_config(self, fresh: dict[str, Any]) -> None:
         """Publish config and keep the firmware registry and DST helper current."""
+        if not fresh.get("pwm_count"):
+            # Some controllers omit their channel count from configuration; the
+            # count found in their state must not be lost.
+            fresh.pop("pwm_count", None)
         self.config.update(fresh)
-        self._auxiliary_read_succeeded("configuration")
         registry = device_registry.async_get(self.hass)
         identifier = (DOMAIN, self.entry_id)
         if hasattr(registry, "async_get_device_by_identifier"):  # HA 2026.10+
@@ -697,46 +1048,67 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
             self.dst_auto_track = False
 
     async def _async_refresh_config(self, data: dict[str, Any]) -> None:
-        """Read channel and sensor metadata in one request, then publish it."""
-        pwm_count = self.config.get("pwm_count") or len(data.get("pwms", {})) or 8
-        keys = [*self._BASE_CONFIG_KEYS, "oldfade"]
-        if self.supports_maintenance_config:
-            keys.extend(("service_timeout", "service_value", "weather#web"))
-        for channel in range(1, pwm_count + 1):
-            keys.extend(
-                f"pwm#{channel}#{key}"
-                for key in ("name", "onoff", "max", "color", "manager", "fixed")
-            )
-            keys.append(f"dayplanner#marker#{channel}")
-            if self.supports_maintenance_config:
-                keys.extend(
-                    (
-                        f"pwm#{channel}#service",
-                        f"pwm#{channel}#nomaint",
-                        f"pwm#{channel}#weather",
-                    )
-                )
-        for rom in data.get("sensors", {}):
-            keys.extend(
-                f"sensors#sensor#{rom}#{key}" for key in ("name", "unit", "unitcomma")
-            )
-        program_ids = {
-            channel["weather_program_id"]
-            for channel in data.get("weather", [])
-            if channel is not None and channel.get("weather_program_id") is not None
-        }
-        keys.extend(f"weather#setup#{pid}#name" for pid in sorted(program_ids))
+        """Read the settings behind the entities that are due with this poll.
+
+        Mostly none are. All of them are read about every five minutes, and with
+        the next poll after a restart, an outage, a restored backup or a factory
+        reset. New probes and weather programs, and settings that Home Assistant
+        just wrote, are read by themselves.
+        """
+        found = self.config.get("pwm_count") or len(data.get("pwms", {})) or 8
         async with self._config_lock:
-            fresh = await self.async_get_config(keys)
-            # Some controllers omit their channel count from configuration.
-            fresh["pwm_count"] = fresh.get("pwm_count") or pwm_count
-            self._apply_config(fresh)
+            read = await self._async_read_settings(
+                lambda config: settings.entity_keys(
+                    config, data, config.get("pwm_count") or found
+                ),
+                self._settings_max_age,
+            )
+            self.config["pwm_count"] = self.config.get("pwm_count") or found
+        if read:
+            self._auxiliary_read_succeeded("configuration")
+
+    async def async_request_refresh(self, *, with_settings: bool = True) -> None:
+        """Poll soon, and read all settings again unless told otherwise.
+
+        Home Assistant asks for this when a user or an automation updates an
+        entity. Our own commands only change the state, so they leave settings out.
+        """
+        if with_settings:
+            self._read_times.forget_all()
+        await super().async_request_refresh()
 
     # ------------------------------------------------------------------
     # Coordinator update
     # ------------------------------------------------------------------
 
     _FAILURE_GRACE = 3
+    # Ages in seconds after which settings are read again: with a poll, before a
+    # command or an answer that depends on them, and for the Day Planner card.
+    _SETTINGS_INTERVAL = 300
+    _COMMAND_MAX_AGE = 60
+    _PLANNING_MAX_AGE = 10
+    # Seconds a command may wait for the controller, behind other commands too;
+    # for how long after an answer nobody else can have connected; and how close
+    # together the commands of one group are.
+    _COMMAND_PATIENCE = 10
+    _JUST_ANSWERED = 0.1
+    _SAME_GROUP = 1
+    _TIMER_MARGIN = 2
+    # The controller's clock and ours may differ this much between two polls.
+    _UPTIME_TOLERANCE = 15
+    _WIFI_MAC_RETRY = timedelta(minutes=10)
+    _OMITTED_STATE_KEYS = (
+        "tick",
+        "service_mode",
+        "blackout",
+        "service_left",
+        "timewarp_at",
+        "timewarp_at_left",
+        "thunder",
+        "firmware_new",
+        "pwmloop_stopped",
+        "sensors",
+    )
 
     async def _async_refresh_state(self) -> dict[str, Any]:
         self._last_state_refresh_succeeded = False
@@ -779,20 +1151,59 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
 
         if self._consecutive_failures >= self._FAILURE_GRACE:
             _LOGGER.info("SunRiser at %s is available again", self.host)
+            self._read_times.forget_all()
         # Repairs persist across coordinator reloads; the counter does not.
         async_delete_issue(self.hass, DOMAIN, f"device_unreachable_{self.entry_id}")
         self._consecutive_failures = 0
         self._last_state_refresh_succeeded = True
         self._last_successful_read["state"] = dt_util.utcnow()
+        self._check_uptime(state)
         data = dict(self.data or {})
         # Keep the countdown and its timestamp in the same published snapshot.
         data["_state_received_at"] = dt_util.utcnow()
-        for key in ("service_mode", "blackout", "service_left"):
+        # The controller omits these when they do not apply (for example, sensors
+        # without any probe), so an earlier value must not outlive this read.
+        for key in self._OMITTED_STATE_KEYS:
             data.pop(key, None)
         data["timewarp"] = 0  # reset before merge; device omits the key when inactive
         data.update(state)
+        if "sensors" in state:
+            data["sensors"] = self._measured_sensors(state)
 
         return data
+
+    def _check_uptime(self, state: dict[str, Any]) -> None:
+        """Read all settings again when the uptime does not continue the last one.
+
+        The controller restarted, perhaps with other firmware or a restored
+        backup, or Home Assistant itself was suspended.
+        """
+        uptime = state.get("uptime")
+        now = time.monotonic()
+        if uptime is not None and self._last_uptime is not None:
+            expected = self._last_uptime[0] + now - self._last_uptime[1]
+            if abs(uptime - expected) > self._UPTIME_TOLERANCE:
+                self._read_times.forget_all()
+        self._last_uptime = None if uptime is None else (uptime, now)
+
+    def _measured_sensors(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Hold back the zero a probe reports until its first conversion.
+
+        The controller lists a probe about a second before it has measured, with
+        a raw reading of 0. A real zero is accepted on the next poll.
+        """
+        previous = self.data or {}
+        restarted = (state.get("uptime") or 0) < (previous.get("uptime") or 0)
+        known: dict[str, Any] = {} if restarted else previous.get("sensors") or {}
+        sensors: dict[str, Any] = state["sensors"]
+        return {
+            rom: (
+                None
+                if reading is not None and reading[1] == 0 and rom not in known
+                else reading
+            )
+            for rom, reading in sensors.items()
+        }
 
     def _auxiliary_read_failed(
         self, source: Literal["weather", "configuration"], err: Exception
@@ -825,9 +1236,23 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
             self._auxiliary_read_failed("weather", err)
             data.setdefault("weather", [])
         else:
+            self._check_weather_programs(data.get("weather") or [], weather)
             data["weather"] = weather
             self._auxiliary_read_succeeded("weather")
         return data
+
+    def _check_weather_programs(self, before: list[Any], after: list[Any]) -> None:
+        """Read the weather assignment again of channels that run another program."""
+        programs = [
+            [
+                None if channel is None else channel.get("weather_program_id")
+                for channel in weather
+            ]
+            for weather in (before, after)
+        ]
+        for channel, (old, new) in enumerate(zip_longest(*programs), 1):
+            if old != new:
+                self._read_times.forget("weather#web", f"pwm#{channel}#weather")
 
     async def _async_update_data(self) -> dict[str, Any]:
         data = await self._async_refresh_state()
@@ -848,7 +1273,25 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         else:
             # Refresh firmware first so an upgrade cannot trigger a legacy DST write.
             await self._async_sync_dst()
+        await self._async_refresh_wifi_mac(data)
         return data
+
+    async def _async_refresh_wifi_mac(self, state: dict[str, Any]) -> None:
+        """Read the WiFi address once; the module reports it some time after boot."""
+        now = dt_util.utcnow()
+        if (
+            not self.wifi_mac_requested
+            or self.wifi_mac is not None
+            or not self._is_sunriser_10(state)
+            or not self._firmware_at_least(1, 8)
+            or (self._wifi_mac_retry_at is not None and now < self._wifi_mac_retry_at)
+        ):
+            return
+        self._wifi_mac_retry_at = now + self._WIFI_MAC_RETRY
+        try:
+            self.wifi_mac = decode_wifi_mac(await self.async_get_firmware())
+        except _READ_ERRORS as err:
+            _LOGGER.debug("Could not read the WiFi MAC from %s: %s", self.host, err)
 
     # ------------------------------------------------------------------
     # Convenience helpers for entities

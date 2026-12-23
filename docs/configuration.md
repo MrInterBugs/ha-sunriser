@@ -13,7 +13,7 @@ After setup, go to **Settings -> Devices & Services -> SunRiser -> Configure** t
 
 | Option | Description | Range / Format | Default |
 |--------|-------------|----------------|---------|
-| Poll interval | How often HA refreshes state, weather, and configuration | {{ cfg.scan_interval_min }}-{{ cfg.scan_interval_max }} s | {{ cfg.default_scan_interval }} s |
+| Poll interval | How often HA refreshes state and weather; [settings](#how-polling-works) are read less often | {{ cfg.scan_interval_min }}-{{ cfg.scan_interval_max }} s | {{ cfg.default_scan_interval }} s |
 | Scheduled daily reboot | Optionally reboot the controller once a day | on / off | off |
 | Scheduled reboot time | Time of day to reboot (24-hour format) | HH:MM | {{ cfg.default_reboot_time }} |
 
@@ -21,23 +21,66 @@ Changing any option reloads the integration automatically - no restart required.
 
 ## How polling works
 
-Each poll reads state, weather, and configuration consecutively. Channel changes, new temperature probes, firmware changes, and weather program names are refreshed every {{ cfg.default_scan_interval }} seconds by default. New temperature sensors appear only after their names, units, and decimal scaling have loaded; failed metadata reads are retried on the next poll.
+Each poll reads state and weather: outputs, temperatures, modes and current weather effects. These take the controller about a tenth of a second.
 
-The Day Planner card requests a fresh read-only schedule snapshot on each card refresh, including program details needed for weekly curves. Its refresh interval controls these additional reads independently of the regular coordinator poll interval. It makes no controller writes.
+The settings behind the entities, such as channel names, types, managers and maintenance levels, take one to two seconds. A SunRiser 10 on WiFi serves one connection at a time, so its website has to wait meanwhile. Settings are therefore read about every {{ cfg.settings_interval // 60 }} minutes, or with every poll if the poll interval is longer. They are also read:
+
+- with the next poll after Home Assistant changed them, restored a backup or reset the controller to factory settings
+- with the next poll after the controller restarted, its firmware changed, or three or more polls in a row failed
+- with the same poll that finds a new temperature probe or a channel with another weather program
+- before a light or switch command, or a change to a channel's manager, fixed value or maintenance settings, for that channel, if they are older than a minute
+
+A change made in the controller's own interface therefore appears within about {{ cfg.settings_interval // 60 }} minutes. To see it at once, use the `homeassistant.update_entity` action on any entity of the controller, or reload the integration.
+
+If that check finds that the channel was turned from a light into a switch, or the reverse, or is no longer used, the command or change is refused with an error instead of being sent.
+
+New temperature sensors appear only after their names, units, and decimal scaling have loaded; failed reads are retried on the next poll.
+
+### When the controller is busy
+
+If the website or another client is using the only connection, Home Assistant repeats a read for up to about nine seconds, which is longer than a page of the website takes to load. The number of repeats is limited, so a controller that is switched off is still reported as disconnected at the first failed poll and unavailable after {{ cfg.failure_grace }}.
+
+Commands and changed settings are never repeated, because the controller may have carried them out even if its answer was lost. On a SunRiser 10 they wait for their turn instead: Home Assistant first asks the controller whether it has time, repeats that question for up to about ten seconds, and then sends the command once. Several commands keep their order.
+
+- "Nothing was sent to it" means that the controller stayed busy or could not be reached. You can simply try again.
+- With any other connection error the command may have been carried out. Check the state before trying again.
 
 ## Entity types
 
 | Platform | Created when | Notes |
 |---|---|---|
 | `light` | PWM channel with `pwm#X#onoff = false` (dimmable) | |
-| `switch` | PWM channel with `pwm#X#onoff = true` (on/off only) | Also creates Maintenance Mode and Time Lapse Mode; DST Auto-Track is only created for firmware older than 1.006 |
+| `switch` | PWM channel with `pwm#X#onoff = true` (on/off only) | Also creates Maintenance Mode and Time Lapse Mode; firmware 1.006+ adds Thunderstorm when a channel uses a weather profile with thunder; DST Auto-Track is only created for firmware older than 1.006 |
 | `select` | Every active channel - controls the manager (`none` / `dayplanner` / `weekplanner` / `fixed`); firmware 1.006+ also provides existing weather-profile assignment | Disabled by default; enable in entity settings |
 | `number` | Every active channel - sets the fixed brightness (0-{{ cfg.pwm_max }}) | Disabled by default; enable in entity settings |
-| `sensor` | Uptime, Firmware Version, and Hostname are always created; probes and weather channels are discovered from device data | Uptime is disabled by default; weather states are `clear`, `cloudy`, `rain`, `thunder`, or `moon` |
-| `binary_sensor` | Always - device connectivity (derived from last state poll) | |
+| `sensor` | Uptime, Firmware Version, and Hostname are always created; probes and weather channels are discovered from device data | Uptime is disabled by default; weather states are `clear`, `cloudy`, `rain`, `thunder`, or `moon`; see [weather sensors](#weather-sensors) |
+| `binary_sensor` | Always - device connectivity (derived from last state poll); firmware 1.008 adds Lighting Preview and Firmware Update Available | |
 | `button` | Always - Reboot | |
 
-Channels where `pwm#X#color` is empty are unused and produce no entities. To activate a channel, log into the SunRiser web UI and assign a colour to it - the integration will pick it up automatically on the next poll.
+Channels where `pwm#X#color` is empty are unused and produce no entities. To activate a channel, log into the SunRiser web UI and assign a colour to it - the integration will pick it up automatically within about {{ cfg.settings_interval // 60 }} minutes.
+
+A temperature probe that the controller no longer reports becomes `unknown`. The
+controller itself keeps the last reading for up to about two minutes after a probe
+is unplugged. The entity recovers when the probe returns.
+
+## Firmware versions
+
+| Feature | 1.006 | 1.007 | 1.008 |
+|---|---|---|---|
+| Lights, planners, maintenance, blackout, time-lapse, weather, backup and restore | yes | yes | yes |
+| Thunderstorm switch | yes | yes | yes |
+| Log and error log of an earlier day (`date`) | - | yes | yes |
+| Lighting preview: actions, status, end time and operating mode | - | - | yes |
+| Firmware Update Available | - | - | yes |
+| Cloud dimming attributes | - | - | yes |
+| WiFi MAC address and status LED options (SunRiser 10) | - | - | yes |
+
+Entities for a newer firmware are added on the first poll after the controller
+has been updated and restarted. They become unavailable if it is downgraded.
+
+The Rust build of 1.008 has the same features as 1.008. Firmware Version and the
+device page show `1.008-rust` for it, as the controller reports in its HTTP
+`Server` header.
 
 ## Day Planner card
 
@@ -52,7 +95,7 @@ refresh_interval: 300
 | Setting | Description | Default |
 |---|---|---|
 | `title` | Card heading | `Day Planner` |
-| `refresh_interval` | Seconds between fresh schedule reads and graph updates; at least 1 | `300` |
+| `refresh_interval` | Seconds between schedule reads and graph updates; at least 1. A dashboard in the background waits until it is visible again | `300` |
 | `device_id` | HA device ID of the SunRiser controller; required when more than one is loaded | The only loaded controller |
 | `channels` | Map of PWM channel numbers to display labels | Controller channel names |
 
@@ -69,8 +112,9 @@ channels:
 To find the device ID, select the controller in **Developer Tools -> Actions** for a SunRiser action and switch to YAML to copy `data.device_id`.
 
 The card is a compact, read-only graph of the selected daily/weekly schedules.
-See [Schedule graph](#schedule-graph) below for details. Program details are read
-on demand without increasing the coordinator polling rate.
+See [Schedule graph](#schedule-graph) below for details. Only the schedules in use
+are read, separately from the regular polls. Cards that refresh within a few
+seconds of each other share one read.
 
 ## Maintenance and blackout (firmware 1.006+)
 
@@ -82,7 +126,7 @@ assume that blackout switches every output off.
 |---|---|
 | Blackout Mode switch | Start/end blackout |
 | Existing Maintenance Mode switch | Start/end a maintenance session; remains **on during blackout** for compatibility |
-| Operating Mode sensor | Distinguishes normal, maintenance, blackout and time-lapse; missing state is unknown |
+| Operating Mode sensor | Distinguishes normal, maintenance, blackout, time-lapse and lighting preview; missing state is unknown |
 | Maintenance Ends At sensor | Disabled by default; estimated expiry from the latest firmware countdown; unknown when inactive, indefinite, or not reported |
 | Maintenance Timeout number | Persistent timeout for both modes, 0-10,080 minutes; **0 means never** |
 | Per-channel Maintenance Level number | Dimmable channel's configured maintenance percentage, 0-100 |
@@ -113,12 +157,76 @@ hardware validation.
 Enable the optional **Weather Profile** select for each channel in the device's
 entity settings. Select an existing profile or **None**. Names include the profile
 ID so identically named profiles remain distinguishable. Renaming a profile does
-not change the entity identity. Changes in the vendor interface appear after a
-successful poll. A missing assigned profile is shown explicitly until reassigned.
+not change the entity identity. Another profile assigned in the vendor interface
+appears after a successful poll; renamed and new profiles within about
+{{ cfg.settings_interval // 60 }} minutes. A missing assigned profile is shown explicitly until reassigned.
 
 This changes only the channel assignment. Create profiles and edit their shared
 cloud/rain/thunder/moon settings in the vendor interface; no storm commands are
 sent when selecting a profile.
+
+## Lighting preview (firmware 1.008+)
+
+A preview shows the lights as the planners set them at a chosen time of day. Start
+it with [`sunriser.start_lighting_preview`](services.md#lighting-preview) and end
+it with `sunriser.cancel_lighting_preview`. The controller ends it by itself after
+10 minutes. Nothing is saved.
+
+| Entity | Purpose |
+|---|---|
+| Lighting Preview binary sensor | On during a preview; the `preview_time` attribute is the time shown |
+| Lighting Preview Ends At sensor | Disabled by default; end time from the controller's countdown; unknown when no preview runs |
+| Operating Mode sensor | Reports `lighting_preview`. Maintenance and blackout take priority: only excluded channels show the preview then |
+
+A preview and a time-lapse replace each other. The Time Lapse Mode switch is off
+during a preview, but turning it off also ends the preview, because the controller
+has one command for both. These also end a preview early:
+
+- Saving any controller setting, from Home Assistant or the controller's own
+  interface. This includes the manager, fixed value, weather profile,
+  maintenance settings, schedules and LED options.
+- Setting a light or switch directly. The controller drops the preview when that
+  manual control ends, after about a minute.
+- Ending maintenance or blackout.
+
+## Weather sensors
+
+Each channel with a weather profile has one sensor. `rain` is reported only while
+a rain front is passing. These attributes describe the plan and the current effect:
+
+| Attribute | Meaning |
+|---|---|
+| `rain_active`, `clouds_active`, `thunder_active`, `moon_active` | The effect is running now |
+| `rain_next_at` | End of the current rain front, or start of the next |
+| `clouds_next_change_at`, `thunder_next_change_at`, `moon_next_change_at` | Next change of that effect |
+| `rain_duration_mins` | Rain planned for the day in minutes. Firmware 1.006 reports the part not yet assigned to a front. It is not the remaining time of a front |
+| `cloud_ticks` | Clouds planned for the day in milliseconds, with the same difference on firmware 1.006 |
+| `clouds_dim`, `clouds_dim_max` | Firmware 1.008: dimming by the current cloud, now and at its darkest, in percent |
+
+The **Thunderstorm** switch starts a storm at once on every channel whose weather
+profile has thunder, and ends it. Its state also shows storms the controller
+started itself. The controller ignores storms during a time-lapse or a lighting
+preview, so the switch reports an error then.
+
+## Firmware update notice (firmware 1.008+)
+
+**Firmware Update Available** repeats the result of the controller's own online
+check. Home Assistant does not contact the vendor and does not install firmware;
+update from the controller's interface. The sensor is off until the controller's
+first successful check, and unknown when update checks are turned off in the
+controller's settings.
+
+## Status LED and WiFi address (SunRiser 10, firmware 1.008+)
+
+These entities are disabled by default; enable them in the entity settings.
+
+| Entity | Purpose |
+|---|---|
+| Firmware Update LED switch | Let the status LED signal that newer firmware was found |
+| Per-probe Warning LED switch | Let the status LED signal a temperature outside the probe's minimum and maximum. Set those limits in the controller's interface |
+| WiFi MAC Address sensor | Address of the WiFi module; read once, and hidden in diagnostics |
+
+The switches are saved settings, not the present state of the LED.
 
 ## Schedule graph
 

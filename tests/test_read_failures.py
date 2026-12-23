@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import aiohttp
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.helpers import issue_registry
 
 from custom_components.sunriser.coordinator import SunRiserCoordinator
@@ -43,6 +44,7 @@ async def test_unexpected_errors_reach_ha_with_traceback(
 async def test_auxiliary_outage_warns_once_and_recovers(
     coordinator: SunRiserCoordinator,
     caplog: pytest.LogCaptureFixture,
+    freezer: FrozenDateTimeFactory,
     source: str,
     error: Exception,
 ) -> None:
@@ -61,6 +63,7 @@ async def test_auxiliary_outage_warns_once_and_recovers(
     )
     setattr(coordinator, method, AsyncMock(side_effect=error))
     later = now + timedelta(minutes=5)
+    freezer.tick(timedelta(minutes=5))  # The settings are due again.
     with caplog.at_level(logging.INFO), patch(
         "custom_components.sunriser.coordinator.dt_util.utcnow", return_value=later
     ):
@@ -86,6 +89,7 @@ async def test_auxiliary_outage_warns_once_and_recovers(
             sum(f"{source} reads recovered" in r.message for r in caplog.records) == 1
         )
         # A new outage gets its own warning after the same threshold.
+        freezer.tick(timedelta(minutes=5))
         setattr(coordinator, method, AsyncMock(side_effect=error))
         for _ in range(3):
             await coordinator.async_refresh()

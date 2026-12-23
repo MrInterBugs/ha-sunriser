@@ -82,6 +82,7 @@ class SunRiserPWMManagerSelect(CoordinatorEntity[SunRiserCoordinator], SelectEnt
 
     async def async_select_option(self, option: str) -> None:
         value = _MANAGER_TO_INT.get(option, 0)
+        await self.coordinator.async_confirm_channel(self._pwm_num)
         await self.coordinator.async_set_config({f"pwm#{self._pwm_num}#manager": value})
 
 

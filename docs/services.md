@@ -91,7 +91,7 @@ data:
 
 ## Day planner schedules
 
-Read a channel's stored day planner markers from HA's configuration cache:
+Read a channel's stored day planner markers. They are read from the controller again if they are more than a minute old; if it does not answer, the last known ones are returned:
 
 ```yaml
 action: sunriser.get_dayplanner_schedule
@@ -124,6 +124,38 @@ data:
 Turn off the controller's **Maintenance Mode** switch to end either session.
 Automations can use `switch.turn_off` targeting that switch. This leaves stored
 configuration and time-lapse unchanged.
+
+## Lighting preview
+
+Show the lights as scheduled for 18:30, on firmware 1.008 or later:
+
+```yaml
+action: sunriser.start_lighting_preview
+data:
+  time: "18:30"
+```
+
+The preview ends by itself after 10 minutes. To end it sooner:
+
+```yaml
+action: sunriser.cancel_lighting_preview
+```
+
+Calling the start action again moves the preview and restarts the 10 minutes. See
+[lighting preview](configuration.md#lighting-preview-firmware-1008) for its status
+entities and for what else ends a preview.
+
+## Logs of an earlier day
+
+Firmware 1.007 and later keep one log and one error log per day. Without `date`,
+both actions return today's. `content` is empty when that day has no log.
+
+```yaml
+action: sunriser.get_errors
+data:
+  date: "2026-12-20"
+response_variable: result
+```
 
 ## Planning snapshot
 

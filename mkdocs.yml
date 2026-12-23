@@ -69,5 +69,6 @@ nav:
     - Button: api/button.md
     - Number: api/number.md
     - Select: api/select.md
+    - Firmware 1.008: api/firmware_1008.md
     - Diagnostics: api/diagnostics.md
     - Integration Setup: api/init.md

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Aedan Lawrence <aedan@mrinterbugs.uk>
 from __future__ import annotations
 
+from datetime import date, time
 import logging
 import pathlib
 from typing import Any, TypedDict, cast
@@ -40,7 +41,7 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(  # pyright: ignore[reportUnk
 
 _CARD_URL = "/sunriser/sunriser-dayplan-card.js"
 _CARD_PATH = pathlib.Path(__file__).parent / "www" / "sunriser-dayplan-card.js"
-_CARD_VERSION = "1.5.2"
+_CARD_VERSION = "1.5.3"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -56,9 +57,16 @@ _SERVICE_FACTORY_BACKUP = "download_factory_backup"
 _SERVICE_FIRMWARE = "download_firmware"
 _SERVICE_BOOTLOAD = "download_bootload"
 _SERVICE_FACTORY_RESET = "factory_reset"
+_SERVICE_START_PREVIEW = "start_lighting_preview"
+_SERVICE_CANCEL_PREVIEW = "cancel_lighting_preview"
+
+# A total timeout raises TimeoutError, which is not an aiohttp.ClientError.
+_DEVICE_ERRORS = (aiohttp.ClientError, TimeoutError)
 
 _DEVICE_FIELDS: dict[vol.Marker, Any] = {vol.Optional("device_id"): cv.string}
 _DEVICE_SCHEMA = vol.Schema(_DEVICE_FIELDS)
+_LOG_SCHEMA = vol.Schema({**_DEVICE_FIELDS, vol.Optional("date"): cv.date})
+_START_PREVIEW_SCHEMA = vol.Schema({**_DEVICE_FIELDS, vol.Required("time"): cv.time})
 _RESTORE_SCHEMA = vol.Schema({**_DEVICE_FIELDS, vol.Required("file_path"): cv.string})
 
 _GET_DAYPLANNER_SCHEMA = vol.Schema(
@@ -274,6 +282,11 @@ def _get_coordinator(
     return cast(SunRiserCoordinator, entries[0].runtime_data)
 
 
+def _reason(err: Exception) -> str:
+    """Error text for the user; a timeout has no message of its own."""
+    return str(err) or type(err).__name__
+
+
 def _register_services(hass: HomeAssistant) -> None:
     if hass.services.has_service(DOMAIN, _SERVICE_BACKUP):
         return  # already registered (re-entrant safety)
@@ -282,11 +295,11 @@ def _register_services(hass: HomeAssistant) -> None:
         coordinator = _get_coordinator(hass, call.data.get("device_id"))
         try:
             data = await coordinator.async_get_backup()
-        except aiohttp.ClientError as err:
+        except _DEVICE_ERRORS as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="backup_retrieve_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         now = dt_util.now().strftime("%Y%m%d_%H%M%S")
         filename = f"sunriser_backup_{now}_{coordinator.entry_id}_{uuid4().hex}.msgpack"
@@ -302,7 +315,7 @@ def _register_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="backup_write_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         _LOGGER.info("SunRiser backup saved to %s", path)
         result: _FilePathResponse = {"path": path}
@@ -331,27 +344,30 @@ def _register_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="restore_read_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         coordinator = _get_coordinator(hass, call.data.get("device_id"))
         try:
             await coordinator.async_restore(data)
-        except aiohttp.ClientError as err:
+        except _DEVICE_ERRORS as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="restore_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
+
+    def _log_day(call: ServiceCall) -> date | None:
+        return cast("date | None", call.data.get("date"))
 
     async def handle_get_errors(call: ServiceCall) -> ServiceResponse:
         coordinator = _get_coordinator(hass, call.data.get("device_id"))
         try:
-            content = await coordinator.async_get_errors()
-        except aiohttp.ClientError as err:
+            content = await coordinator.async_get_errors(_log_day(call))
+        except _DEVICE_ERRORS as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="get_errors_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         result: _ContentResponse = {"content": content}
         return cast(ServiceResponse, result)
@@ -359,12 +375,12 @@ def _register_services(hass: HomeAssistant) -> None:
     async def handle_get_log(call: ServiceCall) -> ServiceResponse:
         coordinator = _get_coordinator(hass, call.data.get("device_id"))
         try:
-            content = await coordinator.async_get_log()
-        except aiohttp.ClientError as err:
+            content = await coordinator.async_get_log(_log_day(call))
+        except _DEVICE_ERRORS as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="get_log_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         result: _ContentResponse = {"content": content}
         return cast(ServiceResponse, result)
@@ -386,14 +402,14 @@ def _register_services(hass: HomeAssistant) -> None:
         DOMAIN,
         _SERVICE_GET_ERRORS,
         handle_get_errors,
-        schema=_DEVICE_SCHEMA,
+        schema=_LOG_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.async_register(  # pyright: ignore[reportUnknownMemberType]
         DOMAIN,
         _SERVICE_GET_LOG,
         handle_get_log,
-        schema=_DEVICE_SCHEMA,
+        schema=_LOG_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
 
@@ -415,11 +431,11 @@ def _register_services(hass: HomeAssistant) -> None:
             await coordinator.async_set_dayplanner(
                 call.data["pwm"], call.data["markers"]
             )
-        except aiohttp.ClientError as err:
+        except _DEVICE_ERRORS as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="set_dayplanner_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
 
     hass.services.async_register(  # pyright: ignore[reportUnknownMemberType]
@@ -441,11 +457,11 @@ def _register_services(hass: HomeAssistant) -> None:
         pwm: int = call.data["pwm"]
         try:
             schedule = await coordinator.async_get_weekplanner(pwm)
-        except (aiohttp.ClientError, msgpack.UnpackException) as err:
+        except (*_DEVICE_ERRORS, InvalidResponse, msgpack.UnpackException) as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="get_weekplanner_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         result: _WeekplannerScheduleResponse = {
             "pwm": pwm,
@@ -461,11 +477,11 @@ def _register_services(hass: HomeAssistant) -> None:
             await coordinator.async_set_weekplanner(
                 call.data["pwm"], call.data["schedule"]
             )
-        except aiohttp.ClientError as err:
+        except _DEVICE_ERRORS as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="set_weekplanner_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
 
     hass.services.async_register(  # pyright: ignore[reportUnknownMemberType]
@@ -486,7 +502,7 @@ def _register_services(hass: HomeAssistant) -> None:
         coordinator = _get_coordinator(hass, call.data.get("device_id"))
         try:
             return cast(ServiceResponse, await coordinator.async_get_planning())
-        except (aiohttp.ClientError, TimeoutError, InvalidResponse) as err:
+        except (*_DEVICE_ERRORS, InvalidResponse) as err:
             raise HomeAssistantError("Could not read controller schedules") from err
 
     hass.services.async_register(  # pyright: ignore[reportUnknownMemberType]
@@ -495,6 +511,42 @@ def _register_services(hass: HomeAssistant) -> None:
         handle_get_planning,
         schema=_DEVICE_SCHEMA,
         supports_response=SupportsResponse.ONLY,
+    )
+
+    async def handle_start_preview(call: ServiceCall) -> None:
+        coordinator = _get_coordinator(hass, call.data.get("device_id"))
+        at: time = call.data["time"]
+        try:
+            await coordinator.async_start_lighting_preview(at.hour * 60 + at.minute)
+        except _DEVICE_ERRORS as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="lighting_preview_failed",
+                translation_placeholders={"error": _reason(err)},
+            ) from err
+
+    async def handle_cancel_preview(call: ServiceCall) -> None:
+        coordinator = _get_coordinator(hass, call.data.get("device_id"))
+        try:
+            await coordinator.async_cancel_lighting_preview()
+        except (*_DEVICE_ERRORS, InvalidResponse) as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="lighting_preview_failed",
+                translation_placeholders={"error": _reason(err)},
+            ) from err
+
+    hass.services.async_register(  # pyright: ignore[reportUnknownMemberType]
+        DOMAIN,
+        _SERVICE_START_PREVIEW,
+        handle_start_preview,
+        schema=_START_PREVIEW_SCHEMA,
+    )
+    hass.services.async_register(  # pyright: ignore[reportUnknownMemberType]
+        DOMAIN,
+        _SERVICE_CANCEL_PREVIEW,
+        handle_cancel_preview,
+        schema=_DEVICE_SCHEMA,
     )
 
     async def handle_factory_backup(call: ServiceCall) -> ServiceResponse:
@@ -512,11 +564,11 @@ def _register_services(hass: HomeAssistant) -> None:
                 translation_key="factory_backup_retrieve_failed",
                 translation_placeholders={"error": f"HTTP {err.status}"},
             ) from err
-        except aiohttp.ClientError as err:
+        except _DEVICE_ERRORS as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="factory_backup_retrieve_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         now = dt_util.now().strftime("%Y%m%d_%H%M%S")
         filename = f"sunriser_factory_backup_{now}_{coordinator.entry_id}_{uuid4().hex}.msgpack"
@@ -532,7 +584,7 @@ def _register_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="factory_backup_write_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         _LOGGER.info("SunRiser factory backup saved to %s", path)
         result: _FilePathResponse = {"path": path}
@@ -542,11 +594,11 @@ def _register_services(hass: HomeAssistant) -> None:
         coordinator = _get_coordinator(hass, call.data.get("device_id"))
         try:
             data = await coordinator.async_get_firmware()
-        except aiohttp.ClientError as err:
+        except _DEVICE_ERRORS as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="firmware_retrieve_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         now = dt_util.now().strftime("%Y%m%d_%H%M%S")
         filename = (
@@ -564,7 +616,7 @@ def _register_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="firmware_write_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         _LOGGER.info("SunRiser firmware info saved to %s", path)
         result: _FilePathResponse = {"path": path}
@@ -574,11 +626,11 @@ def _register_services(hass: HomeAssistant) -> None:
         coordinator = _get_coordinator(hass, call.data.get("device_id"))
         try:
             data = await coordinator.async_get_bootload()
-        except aiohttp.ClientError as err:
+        except _DEVICE_ERRORS as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="bootload_retrieve_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         now = dt_util.now().strftime("%Y%m%d_%H%M%S")
         filename = (
@@ -596,7 +648,7 @@ def _register_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="bootload_write_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         _LOGGER.info("SunRiser bootload info saved to %s", path)
         result: _FilePathResponse = {"path": path}
@@ -606,11 +658,11 @@ def _register_services(hass: HomeAssistant) -> None:
         coordinator = _get_coordinator(hass, call.data.get("device_id"))
         try:
             await coordinator.async_factory_reset()
-        except aiohttp.ClientError as err:
+        except _DEVICE_ERRORS as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="factory_reset_failed",
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": _reason(err)},
             ) from err
         _LOGGER.warning("SunRiser factory reset triggered - all config wiped")
 

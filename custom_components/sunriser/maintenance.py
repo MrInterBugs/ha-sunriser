@@ -82,6 +82,7 @@ class SunRiserMaintenanceConfigSwitch(MaintenanceEntity, SwitchEntity):
             "maintenance_excluded" if exclusion else "maintenance_output",
             channel,
         )
+        self._exclusion = exclusion
         self._key = f"pwm#{channel}#{'nomaint' if exclusion else 'service'}"
         self._on_value: int | bool = True if exclusion else 100
         self._off_value: int | bool = False if exclusion else 0
@@ -92,10 +93,19 @@ class SunRiserMaintenanceConfigSwitch(MaintenanceEntity, SwitchEntity):
         return bool(self.coordinator.config.get(self._key))
 
     async def async_turn_on(self, **kwargs: object) -> None:
-        await self.coordinator.async_set_maintenance_config(self._key, self._on_value)
+        await self._async_set(self._on_value)
 
     async def async_turn_off(self, **kwargs: object) -> None:
-        await self.coordinator.async_set_maintenance_config(self._key, self._off_value)
+        await self._async_set(self._off_value)
+
+    async def _async_set(self, value: int | bool) -> None:
+        if self.channel is not None:
+            # A dimmable channel takes the output setting as a level in percent;
+            # the exclusion is the same for both.
+            await self.coordinator.async_confirm_channel(
+                self.channel, onoff=None if self._exclusion else True
+            )
+        await self.coordinator.async_set_maintenance_config(self._key, value)
 
 
 class SunRiserMaintenanceNumber(MaintenanceEntity, NumberEntity):
@@ -139,6 +149,9 @@ class SunRiserMaintenanceNumber(MaintenanceEntity, NumberEntity):
             raise ValueError(
                 f"Expected a whole number from 0 to {self._attr_native_max_value}"
             )
+        if self.channel is not None:
+            # An on/off channel would take any level above 0 as on.
+            await self.coordinator.async_confirm_channel(self.channel, onoff=False)
         await self.coordinator.async_set_maintenance_config(self._key, int(value))
 
 
@@ -146,7 +159,13 @@ class SunRiserOperatingModeSensor(MaintenanceEntity, SensorEntity):
     """Current mode, without conflating enabled settings and active operation."""
 
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = ["normal", "maintenance", "blackout", "time_lapse"]
+    _attr_options = [
+        "normal",
+        "maintenance",
+        "blackout",
+        "time_lapse",
+        "lighting_preview",
+    ]
 
     def __init__(self, coordinator: SunRiserCoordinator) -> None:
         super().__init__(coordinator, "operating_mode")

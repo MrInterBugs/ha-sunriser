@@ -5,7 +5,7 @@ After installing requirements.txt into .venv, run explicitly with:
     SUNRISER_HOST=<controller-ip> .venv/bin/pytest tests/test_device.py -v
 
 This suite includes configuration writes, output changes, and simulator reboots.
-It is excluded from normal unit-test runs.
+It is excluded from normal unit-test runs, and skipped unless SUNRISER_HOST is set.
 """
 
 import asyncio
@@ -19,9 +19,15 @@ import pytest
 import pytest_asyncio
 import pytest_socket
 
-# Override with env vars to target the Docker simulator:
+# No default address: these tests write to whatever answers there.
+# To target the Docker simulator:
 #   SUNRISER_HOST=127.0.0.1 SUNRISER_PORT=9000 pytest tests/test_device.py -v -s
-HOST = os.environ.get("SUNRISER_HOST", "192.168.0.13")
+HOST = os.environ.get("SUNRISER_HOST", "")
+if not HOST:
+    pytest.skip(
+        "SUNRISER_HOST is not set; these tests write to the controller",
+        allow_module_level=True,
+    )
 PORT = int(os.environ.get("SUNRISER_PORT", "80"))
 BASE_URL = f"http://{HOST}:{PORT}"
 TIMEOUT = aiohttp.ClientTimeout(total=10)

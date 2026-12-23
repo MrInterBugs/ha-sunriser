@@ -3,12 +3,15 @@
 """Validate consumed firmware fields before publishing a response.
 
 Missing optional fields and unknown fields are retained. A bad known field rejects
-its entire response so callers can keep the last valid snapshot.
+its entire response so callers can keep the last valid snapshot. A field that only
+feeds one optional value is discarded instead, so that value becomes unknown and
+the rest of the controller stays available.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any, TypeGuard, cast
 
 import msgpack
@@ -56,17 +59,48 @@ def _number(value: Any, field: str, *, integer: bool = False) -> None:
         )
 
 
+def _flag(value: Any, field: str) -> None:
+    if type(value) not in (bool, int) or value not in (0, 1):
+        raise InvalidResponse(f"{field} must be a boolean or 0/1")
+
+
+def _percentage(value: Any, field: str) -> None:
+    _number(value, field)
+    if not 0 <= value <= 100:
+        raise InvalidResponse(f"{field} must be a percentage")
+
+
+def _activity(value: Any, field: str) -> None:
+    if not isinstance(value, bool):
+        _number(value, field)
+
+
+def _discard_invalid(
+    values: dict[str, Any], check: Callable[[Any, str], None], *fields: str
+) -> None:
+    for field in fields:
+        if values.get(field) is not None:
+            try:
+                check(values[field], field)
+            except InvalidResponse:
+                del values[field]
+
+
 def decode_state(body: bytes) -> dict[str, Any]:
     state = _mapping(_decode(body), "state")
     for field in ("uptime", "service_mode", "timewarp", "service_left"):
         if state.get(field) is not None:
             _number(state[field], field)
-    if "blackout" in state and state["blackout"] is not None:
-        if type(state["blackout"]) not in (bool, int) or state["blackout"] not in (
-            0,
-            1,
-        ):
-            raise InvalidResponse("blackout must be a boolean or 0/1")
+    if state.get("blackout") is not None:
+        _flag(state["blackout"], "blackout")
+    _discard_invalid(state, _number, "tick", "timewarp_at_left")
+    _discard_invalid(state, _flag, "thunder", "firmware_new")
+    # Rejected like the other mode fields: without it a preview looks like a
+    # time-lapse.
+    if state.get("timewarp_at") is not None:
+        _number(state["timewarp_at"], "timewarp_at", integer=True)
+        if not 0 <= state["timewarp_at"] < 1440:
+            raise InvalidResponse("timewarp_at must be a minute of the day")
     if "pwms" in state:
         pwms = state["pwms"]
         if not _is_mapping(pwms) or len(pwms) > 10:
@@ -98,6 +132,13 @@ def decode_state(body: bytes) -> dict[str, Any]:
 
 def decode_config(body: bytes) -> dict[str, Any]:
     config = _mapping(_decode(body), "configuration")
+    _discard_invalid(
+        config,
+        _flag,
+        "ignoreupgrade",
+        "updateled",
+        *(key for key in list(config) if key.endswith("#statusled")),
+    )
     for key, value in config.items():
         if value is None:
             continue  # Unset configuration values are normal.
@@ -135,8 +176,7 @@ def decode_config(body: bytes) -> dict[str, Any]:
         elif (
             key.startswith("pwm#") and key.rsplit("#", 1)[-1] in ("onoff", "nomaint")
         ) or (key.startswith("programs#setup#") and key.endswith("#deleted")):
-            if type(value) not in (bool, int) or value not in (0, 1):
-                raise InvalidResponse(f"{key} must be a boolean or 0/1")
+            _flag(value, key)
         elif key.startswith(("dayplanner#marker#", "weekplanner#programs#")):
             if not _is_list(value):
                 raise InvalidResponse(f"{key} must be a list")
@@ -164,4 +204,31 @@ def decode_weather(body: bytes) -> list[dict[str, Any] | None]:
         ):
             if channel.get(key) is not None:
                 _number(channel[key], key, integer=key == "weather_program_id")
+        _discard_invalid(
+            channel,
+            _number,
+            "rainfront_start",
+            "rainfront_length",
+            "stormfront_start",
+            "stormfront_length",
+            "cloudticks",
+        )
+        _discard_invalid(
+            channel, _activity, "clouds_state", "thunder_state", "moon_state"
+        )
+        _discard_invalid(channel, _percentage, "clouds_dim", "clouds_dim_max")
     return cast(list[dict[str, Any] | None], weather)
+
+
+def decode_wifi_mac(body: bytes) -> str | None:
+    """The WiFi module's address from /firmware.mp, absent until it is known."""
+    mac = _mapping(_decode(body), "firmware information").get("wifi_mac")
+    if mac is None:
+        return None
+    if (
+        not _is_list(mac)
+        or len(mac) != 6
+        or any(type(part) is not int or not 0 <= part <= 255 for part in mac)
+    ):
+        raise InvalidResponse("wifi_mac must contain six bytes")
+    return ":".join(f"{part:02x}" for part in mac)

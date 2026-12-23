@@ -4,7 +4,7 @@
 # pyright: reportIncompatibleVariableOverride=false
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 from homeassistant.components.sensor import (
@@ -20,6 +20,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .coordinator import SunRiserCoordinator
+from .firmware_1008 import setup_firmware_1008_entities
 from .maintenance import setup_maintenance_entities
 
 PARALLEL_UPDATES = 0
@@ -37,6 +38,7 @@ async def async_setup_entry(
 ) -> None:
     coordinator: SunRiserCoordinator = entry.runtime_data
     setup_maintenance_entities(hass, entry, async_add_entities, "sensor")
+    setup_firmware_1008_entities(entry, async_add_entities, "sensor")
 
     # Static diagnostic sensors - always present.
     async_add_entities(
@@ -192,6 +194,8 @@ class SunRiserWeatherChannelSensor(
 
     _attr_has_entity_name = True
     _attr_translation_key = "weather_channel"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["clear", "cloudy", "rain", "thunder", "moon"]
 
     def __init__(self, coordinator: SunRiserCoordinator, channel: int) -> None:
         super().__init__(coordinator)
@@ -216,7 +220,7 @@ class SunRiserWeatherChannelSensor(
             return None
         if bool(ch.get("thunder_state")):
             return "thunder"
-        if (ch.get("rainmins") or 0) > 0:
+        if ch.get("rainfront_start"):
             return "rain"
         if bool(ch.get("clouds_state")):
             return "cloudy"
@@ -225,12 +229,17 @@ class SunRiserWeatherChannelSensor(
         return "clear"
 
     # Maps raw tick field -> (output attribute name, zero-value label)
+    # rain_next_tick is the end of the front while one is running.
     _TICK_FIELDS: dict[str, tuple[str, str]] = {
         "clouds_next_state_tick": ("clouds_next_change_at", "no clouds today"),
         "rain_next_tick": ("rain_next_at", "no rain today"),
         "thunder_next_state_tick": ("thunder_next_change_at", "no thunder today"),
         "moon_next_state_tick": ("moon_next_change_at", "no moon tonight"),
     }
+    # Attribute names are kept for existing automations. rain_duration_mins and
+    # cloud_ticks are the day's rain (minutes) and cloud (ms) budget, not the
+    # length of current weather. The front starts are controller clock times and
+    # the lengths are minutes, whatever the names say.
     _RENAME_FIELDS: dict[str, str] = {
         "cloudticks": "cloud_ticks",
         "rainmins": "rain_duration_mins",
@@ -250,10 +259,13 @@ class SunRiserWeatherChannelSensor(
         "moon_state": "moon_active",
     }
 
-    def _tick_to_attr(self, tick_value: Any, uptime_ms: int, zero_label: str) -> str:
+    def _tick_to_attr(
+        self, tick_value: Any, now_tick: float, read_at: datetime, zero_label: str
+    ) -> str:
         if tick_value:
-            seconds = round((tick_value - uptime_ms) / 1000)
-            return (dt_util.utcnow() + timedelta(seconds=seconds)).isoformat()
+            # The millisecond counter is 32 bits wide and wraps after 49.7 days.
+            ahead = (tick_value - now_tick + 2**31) % 2**32 - 2**31
+            return (read_at + timedelta(seconds=round(ahead / 1000))).isoformat()
         return zero_label
 
     @property
@@ -262,7 +274,12 @@ class SunRiserWeatherChannelSensor(
         if not ch:
             return {}
 
-        uptime_ms = ((self.coordinator.data or {}).get("uptime") or 0) * 1000
+        # Ticks are relative to the state read of the same poll, not to now.
+        state = self.coordinator.data or {}
+        now_tick = state.get("tick")
+        if now_tick is None:
+            now_tick = (state.get("uptime") or 0) * 1000
+        read_at = state.get("_state_received_at") or dt_util.utcnow()
         result: dict[str, Any] = {}
 
         for k, v in ch.items():
@@ -270,7 +287,7 @@ class SunRiserWeatherChannelSensor(
                 continue
             if k in self._TICK_FIELDS:
                 attr_name, zero_label = self._TICK_FIELDS[k]
-                result[attr_name] = self._tick_to_attr(v, uptime_ms, zero_label)
+                result[attr_name] = self._tick_to_attr(v, now_tick, read_at, zero_label)
             else:
                 result[self._RENAME_FIELDS.get(k, k)] = v
 
@@ -285,9 +302,8 @@ class SunRiserWeatherChannelSensor(
         for state_key, attr_name in self._ACTIVE_STATE_FIELDS.items():
             if state_key in ch:
                 result[attr_name] = bool(ch[state_key])
-        # rain_active: rain is running when rainmins > 0 (device counts down
-        # the remaining minutes of the current rain event).
-        if "rainmins" in ch:
-            result["rain_active"] = (ch.get("rainmins") or 0) > 0
+        # rainmins is the day's budget; only a running front has a start time.
+        if "rainfront_start" in ch:
+            result["rain_active"] = bool(ch["rainfront_start"])
 
         return result

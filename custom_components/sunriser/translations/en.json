@@ -66,6 +66,17 @@
     "binary_sensor": {
       "connectivity": {
         "name": "Connectivity"
+      },
+      "lighting_preview": {
+        "name": "Lighting Preview",
+        "state_attributes": {
+          "preview_time": {
+            "name": "Preview time"
+          }
+        }
+      },
+      "firmware_update_available": {
+        "name": "Firmware Update Available"
       }
     },
     "button": {
@@ -103,7 +114,14 @@
         "name": "Hostname"
       },
       "weather_channel": {
-        "name": "{channel} Weather"
+        "name": "{channel} Weather",
+        "state": {
+          "clear": "Clear",
+          "cloudy": "Cloudy",
+          "rain": "Rain",
+          "thunder": "Thunder",
+          "moon": "Moon"
+        }
       },
       "operating_mode": {
         "name": "Operating Mode",
@@ -111,11 +129,18 @@
           "normal": "Normal",
           "maintenance": "Maintenance",
           "blackout": "Blackout",
-          "time_lapse": "Time-lapse"
+          "time_lapse": "Time-lapse",
+          "lighting_preview": "Lighting preview"
         }
       },
       "maintenance_ends_at": {
         "name": "Maintenance Ends At"
+      },
+      "lighting_preview_ends_at": {
+        "name": "Lighting Preview Ends At"
+      },
+      "wifi_mac": {
+        "name": "WiFi MAC Address"
       }
     },
     "switch": {
@@ -136,6 +161,15 @@
       },
       "maintenance_output": {
         "name": "{channel} Maintenance Output"
+      },
+      "thunderstorm": {
+        "name": "Thunderstorm"
+      },
+      "firmware_update_led": {
+        "name": "Firmware Update LED"
+      },
+      "temperature_warning_led": {
+        "name": "{sensor} Warning LED"
       }
     }
   },
@@ -146,6 +180,12 @@
     }
   },
   "exceptions": {
+    "not_sent": {
+      "message": "The controller is busy or cannot be reached. Nothing was sent to it."
+    },
+    "channel_changed": {
+      "message": "Channel {channel} was set up differently on the controller. Its entities are being updated."
+    },
     "device_required": {
       "message": "Select a SunRiser controller using device_id when multiple controllers are loaded"
     },
@@ -205,6 +245,18 @@
     },
     "factory_reset_failed": {
       "message": "Failed to send factory reset to SunRiser: {error}"
+    },
+    "lighting_preview_unsupported": {
+      "message": "Lighting preview requires firmware 1.008 or later"
+    },
+    "lighting_preview_failed": {
+      "message": "Failed to change the lighting preview: {error}"
+    },
+    "thunderstorm_suspended": {
+      "message": "The controller ignores thunderstorms during a time-lapse or lighting preview. End it first."
+    },
+    "daily_logs_unsupported": {
+      "message": "Reading the log of a chosen day requires firmware 1.007 or later"
     }
   }
 }

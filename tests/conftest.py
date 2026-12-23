@@ -28,6 +28,12 @@ def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
     """Allow HA to load custom integrations from custom_components/ in this repo."""
 
 
+@pytest.fixture(autouse=True)
+def immediate_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeat without waiting; test_retry.py covers the delays."""
+    monkeypatch.setattr("custom_components.sunriser.retry.RETRY_DELAYS", (0,) * 7)
+
+
 ENTRY_ID = "test_entry_id"
 HOST = "192.168.0.99"
 
@@ -125,6 +131,7 @@ async def coordinator(
     coord.config = dict(FAKE_CONFIG)
     coord.data = dict(FAKE_STATE)
 
+    coord.async_confirm_channel = AsyncMock()
     coord.async_set_pwms = AsyncMock()
     coord.async_set_service_mode = AsyncMock()
     coord.async_request_refresh = AsyncMock()

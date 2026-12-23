@@ -9,7 +9,7 @@ The response contains:
 - `coordinator_state`: the latest state and weather snapshot.
 - `last_update_success`: the coordinator's update status.
 
-The integration does not redact these fields. Review the downloaded file before sharing it; it includes local network details and device configuration.
+The WiFi MAC address is redacted. The integration does not redact the other fields. Review the downloaded file before sharing it; it includes local network details and device configuration.
 
 ## Reference
 

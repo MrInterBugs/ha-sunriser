@@ -1,5 +1,170 @@
 # Changelog
 
+## [2.4.0-feature-firmware-1.008-beta.5] - 2026-12-23
+
+Commands and changed settings now wait, instead of failing at once, while the
+controller's website uses the only WiFi connection of a SunRiser 10. Everything
+in beta 4 is included.
+
+### Changed
+
+- On a SunRiser 10, a command or changed setting waits for up to about ten seconds
+  while another client, such as the controller's website, uses the only WiFi
+  connection. It is still sent exactly once, and several keep their order. Before,
+  it was turned away at once and reported an error.
+- If the controller stays busy or cannot be reached, the error says that nothing
+  was sent. With any other connection error the command may have been carried out.
+- Reads that find the controller busy are repeated for up to about nine seconds
+  instead of about four, because a page of the website takes six to eight seconds
+  to load.
+
+### Upgrade
+
+- No settings to change. Entities, their identities and all actions stay the
+  same.
+- A command given while a page of the website is loading can take several seconds
+  to arrive.
+
+## [2.4.0-feature-firmware-1.008-beta.4] - 2026-12-23
+
+Less traffic to the controller, and fewer failures when its website is open at
+the same time. A SunRiser 10 on WiFi serves one connection at a time, and Home
+Assistant used it for about two seconds of every minute. Everything in beta 3 is
+included.
+
+### Changed
+
+- Settings are read about every five minutes instead of with every poll. State
+  and weather still follow the poll interval. In a one-hour comparison with
+  recorded data of two SunRiser 10, settings reads fell from 60 to 12, traffic
+  by about 60% and the time the connection was in use, estimated from measured
+  response times, by about 80%. No controller was used for this comparison.
+- Settings are read earlier when they may have changed: after a change from Home
+  Assistant, a restart, new firmware, a restored backup, a factory reset or an
+  outage, and when a new temperature probe or another weather program appears.
+- Unused channels cost one setting per read instead of ten.
+- The Day Planner card reads only the schedules in use. Several cards share one
+  read, and a dashboard in the background waits until it is visible again.
+- Reads that find the controller busy are repeated up to three times, after about
+  0.5, 1 and 2 seconds. A controller that is off is still reported as
+  disconnected at the first failed poll and unavailable after three.
+
+### Fixed
+
+- A command, changed setting, reboot or factory reset could be sent a second time
+  when the connection was lost before the answer, because the HTTP library
+  repeats such requests by itself. They are now sent once, and report an error.
+- A request could open its connection before the previous one was closed, and be
+  turned away by the controller.
+- A command to a channel that was changed from a light to a switch or the reverse,
+  or is no longer in use, is refused instead of sent. The same applies to its
+  manager, fixed value and maintenance settings. The channel is checked first if
+  its settings are more than a minute old.
+
+### Upgrade
+
+- No settings to change. Entities, their identities and all actions stay the
+  same.
+- A change made in the controller's own interface can take about five minutes to
+  appear, instead of one poll. Use the `homeassistant.update_entity` action on any
+  entity of the controller to see it at once.
+- An action can report a connection error where the automatic repeat used to hide
+  it. The controller may have carried it out: check the state before repeating it.
+
+## [2.4.0-feature-firmware-1.008-beta.3] - 2026-12-22
+
+Support for the Rust build of firmware 1.008. Everything in beta 2 is included.
+
+### Added
+
+- The Rust build of 1.008 is shown as `1.008-rust` in Firmware Version and on
+  the device page, as the controller names itself in its HTTP `Server` header. It
+  has every 1.008 feature, as the C build does. Firmware Version falls back to the
+  configuration's `factory_version` when the header does not name a version.
+- The reported version is included in diagnostics.
+
+### Upgrade
+
+- Nothing changes for the C build of any supported firmware. No extra requests
+  are made: the version comes from the state read of each poll.
+
+## [2.4.0-feature-firmware-1.008-beta.2] - 2026-12-21
+
+Display changes since beta 1. Everything else in beta 1 is included.
+
+### Changed
+
+- Weather sensors show Clear, Cloudy, Rain, Thunder or Moon, each with its own
+  icon, and offer these states in the automation editor. The state values used
+  by automations and templates are still `clear`, `cloudy`, `rain`, `thunder`
+  and `moon`.
+- Blackout Mode has its own icon, also used by Operating Mode during a blackout.
+- Lighting Preview Ends At is disabled by default for new installations.
+  Installations that already have it from beta 1 keep it enabled.
+
+## [2.4.0-feature-firmware-1.008-beta.1] - 2026-12-21
+
+Beta for controller firmware 1.008. Firmware 1.006 and 1.007 remain
+supported.
+
+### Added
+
+- Lighting preview (firmware 1.008): actions `sunriser.start_lighting_preview`,
+  which takes a `time`, and `sunriser.cancel_lighting_preview`; the Lighting
+  Preview binary sensor with a `preview_time` attribute; the Lighting Preview
+  Ends At sensor; and a `lighting_preview` state of Operating Mode.
+- Firmware Update Available binary sensor (firmware 1.008), from the
+  controller's own update check. It does not install anything.
+- `clouds_dim` and `clouds_dim_max` attributes of the weather sensors (firmware
+  1.008): dimming by the current cloud, now and at its darkest, in percent.
+- Thunderstorm switch (firmware 1.006+) when a channel uses a weather profile
+  with thunder. It starts and ends a storm and shows whether one is running.
+- Optional `date` for the `get_log` and `get_errors` actions (firmware 1.007+),
+  which keep one file per day since then.
+- SunRiser 10 with firmware 1.008, disabled by default: Firmware Update LED
+  switch, a Warning LED switch per temperature probe, and WiFi MAC Address
+  sensor. The address is redacted in diagnostics.
+
+### Changed
+
+- Home Assistant still makes three requests per poll. The WiFi MAC address needs
+  one more request, made only when its sensor is enabled and until it is known.
+
+### Fixed
+
+- A lighting preview started in the controller's interface was shown as a
+  time-lapse.
+- Weather sensors showed `rain`, and `rain_active` was true, whenever rain was
+  planned for the day. They now follow the rain front that is running. The other
+  attributes keep their names and values; `rain_duration_mins` is the day's plan.
+- A temperature probe that was unplugged, a finished storm and other values the
+  controller stopped reporting kept their last value. They are now cleared.
+- Firmware 1.006 sometimes drops a configuration read without answering, which
+  delayed setup or skipped a refresh. The read is now repeated once.
+- A temperature probe could briefly show 0 degrees after the controller started
+  or found the probe, before its first measurement. That reading is now skipped.
+- Weather event times drifted by the age of the last poll, and were wrong after
+  the controller had run for 49.7 days.
+- `get_log` and `get_errors` failed on firmware 1.007+ on a day without entries.
+  They now return empty content.
+- Malformed values of optional state, weather and configuration fields no longer
+  reach entities. Only the affected value becomes unknown.
+- A timeout during an action is reported as an error message instead of an
+  unhandled exception.
+
+### Upgrade
+
+- Entity IDs, unique IDs, existing actions and attribute names are unchanged. No
+  configuration is needed.
+- Automations triggered by `rain` or `rain_active` now run only during rain.
+- Operating Mode has the additional state `lighting_preview`. Automations that
+  relied on `time_lapse` for a preview need it.
+- Saving any controller setting ends a running preview; this is how the firmware
+  works. See the configuration guide for what else ends one.
+- Tested with mocked responses and with SunRiser 8 and SunRiser 10 firmware
+  simulators of 1.006, 1.007 and 1.008. Not tested on a physical controller. A
+  newer firmware being available was tested with mocked responses only.
+
 ## [2.3.0] - 2026-11-12
 
 ### Changed

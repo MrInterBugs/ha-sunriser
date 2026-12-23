@@ -7,6 +7,12 @@
           "on": "mdi:lan-connect",
           "off": "mdi:lan-disconnect"
         }
+      },
+      "lighting_preview": {
+        "default": "mdi:clock-outline",
+        "state": {
+          "on": "mdi:clock-start"
+        }
       }
     },
     "button": {
@@ -35,10 +41,39 @@
         "default": "mdi:network"
       },
       "weather_channel": {
-        "default": "mdi:weather-partly-cloudy"
+        "default": "mdi:weather-partly-cloudy",
+        "state": {
+          "clear": "mdi:weather-sunny",
+          "cloudy": "mdi:weather-cloudy",
+          "rain": "mdi:weather-rainy",
+          "thunder": "mdi:weather-lightning",
+          "moon": "mdi:weather-night"
+        }
+      },
+      "operating_mode": {
+        "default": "mdi:state-machine",
+        "state": {
+          "maintenance": "mdi:wrench",
+          "blackout": "mdi:lightbulb-group-off",
+          "time_lapse": "mdi:fast-forward",
+          "lighting_preview": "mdi:clock-start"
+        }
+      },
+      "lighting_preview_ends_at": {
+        "default": "mdi:clock-end"
+      },
+      "wifi_mac": {
+        "default": "mdi:wifi"
       }
     },
     "switch": {
+      "blackout": {
+        "default": "mdi:lightbulb-group-off",
+        "state": {
+          "on": "mdi:lightbulb-group-off",
+          "off": "mdi:lightbulb-group-off-outline"
+        }
+      },
       "maintenance_mode": {
         "default": "mdi:wrench",
         "state": {
@@ -59,6 +94,15 @@
           "on": "mdi:clock-time-eight",
           "off": "mdi:clock-time-eight-outline"
         }
+      },
+      "thunderstorm": {
+        "default": "mdi:weather-lightning-rainy"
+      },
+      "firmware_update_led": {
+        "default": "mdi:led-on"
+      },
+      "temperature_warning_led": {
+        "default": "mdi:thermometer-alert"
       }
     }
   }
