@@ -1,6 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## [2.4.0-feature-firmware-1.008-beta.5] - 2026-12-23
+
+Commands and changed settings now wait, instead of failing at once, while the
+controller's website uses the only WiFi connection of a SunRiser 10. Everything
+in beta 4 is included.
 
 ### Changed
 
@@ -13,6 +17,13 @@
 - Reads that find the controller busy are repeated for up to about nine seconds
   instead of about four, because a page of the website takes six to eight seconds
   to load.
+
+### Upgrade
+
+- No settings to change. Entities, their identities and all actions stay the
+  same.
+- A command given while a page of the website is loading can take several seconds
+  to arrive.
 
 ## [2.4.0-feature-firmware-1.008-beta.4] - 2026-12-23
 
