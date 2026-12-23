@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- On a SunRiser 10, a command or changed setting waits for up to about ten seconds
+  while another client, such as the controller's website, uses the only WiFi
+  connection. It is still sent exactly once, and several keep their order. Before,
+  it was turned away at once and reported an error.
+- If the controller stays busy or cannot be reached, the error says that nothing
+  was sent. With any other connection error the command may have been carried out.
+- Reads that find the controller busy are repeated for up to about nine seconds
+  instead of about four, because a page of the website takes six to eight seconds
+  to load.
+
 ## [2.4.0-feature-firmware-1.008-beta.4] - 2026-12-23
 
 Less traffic to the controller, and fewer failures when its website is open at

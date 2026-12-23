@@ -785,7 +785,7 @@ async def test_wifi_mac_is_read_once_while_enabled(
         # A failed read is retried later and does not fail the poll.
         coordinator._wifi_mac_retry_at = None
         await _poll(hass, http, coordinator, "1.008/SR10", "normal")
-        assert len(http.requests[requests]) == 1 + 4  # three quick repeats
+        assert len(http.requests[requests]) == 1 + 8  # with its repeats
         assert coordinator.last_update_success
 
         coordinator._wifi_mac_retry_at = None
@@ -795,7 +795,7 @@ async def test_wifi_mac_is_read_once_while_enabled(
 
         coordinator._wifi_mac_retry_at = None
         await _poll(hass, http, coordinator, "1.008/SR10", "normal")
-        assert len(http.requests[requests]) == 1 + 4 + 1
+        assert len(http.requests[requests]) == 1 + 8 + 1
 
     diagnostics = await async_get_config_entry_diagnostics(hass, mock_config_entry)
     assert diagnostics["wifi_mac"] == "**REDACTED**"

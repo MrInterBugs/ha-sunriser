@@ -11,7 +11,9 @@ the controller tests rely on:
   (``aiohttp.ClientConnectionError``);
 - without such a reply, ``answer_config`` and ``answer_get`` make the mock answer
   like a running controller: exactly the requested keys, as often as asked;
-- ``requests`` records what was sent, keyed by ``(METHOD, URL)``.
+- ``GET /ok``, the check before a command, is answered and counted in ``checks``
+  unless a reply was registered for it;
+- ``requests`` records everything else that was sent, keyed by ``(METHOD, URL)``.
 """
 
 from __future__ import annotations
@@ -61,6 +63,7 @@ class ControllerHttp:
         )
         self._config: dict[str, Any] | None = None
         self._get: dict[URL, Any] = {}
+        self.checks = 0
 
     def answer_config(self, config: dict[str, Any]) -> None:
         """Answer configuration reads from ``config`` and store writes in it."""
@@ -156,8 +159,11 @@ class ControllerHttp:
 
     async def _answer(self, method: str, url: URL, data: Any) -> Any:
         key = (method.upper(), url)
-        self.requests[key].append(SentRequest(data))
         queue = self._replies.get(key)
+        if key[0] == "GET" and url.path == "/ok" and not queue:
+            self.checks += 1
+            return AiohttpClientMockResponse(method, url, response=b"OK")
+        self.requests[key].append(SentRequest(data))
         if not queue:
             body = self._default(key[0], url, data)
             if body is not None:

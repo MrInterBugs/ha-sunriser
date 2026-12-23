@@ -104,7 +104,7 @@ class OneConnectionServer:
             self.requests.append(f"{method} {path}")
             # Let everything else that is ready try to get in between.
             await asyncio.sleep(0.01)
-            if self.lose_answers:
+            if self.lose_answers and path != "/ok":
                 writer.transport.abort()
                 return
             answer = self._answer(method, path, body)
@@ -119,7 +119,7 @@ class OneConnectionServer:
             writer.close()
 
     def _answer(self, method: str, path: str, body: bytes) -> bytes:
-        if method == "PUT":
+        if method in ("PUT", "DELETE"):
             return b""
         if path == "/state":
             return msgpack.packb({"uptime": 100, "pwms": {"1": 0}, "service_mode": 0})
@@ -135,7 +135,9 @@ async def server(
     monkeypatch: pytest.MonkeyPatch, socket_enabled: None
 ) -> AsyncIterator[OneConnectionServer]:
     pytest_socket.socket_allow_hosts([LOOPBACK])
-    monkeypatch.setattr(retry, "RETRY_DELAYS", (0.01, 0.02, 0.04))
+    monkeypatch.setattr(retry, "RETRY_DELAYS", (0.01,) * 7)
+    # Whether a command needs a check must not depend on how fast a test runs.
+    monkeypatch.setattr(SunRiserCoordinator, "_JUST_ANSWERED", 0)
     server = OneConnectionServer()
     await server.start()
     yield server
@@ -193,10 +195,13 @@ async def test_website_that_stays_costs_one_poll_and_no_flood(
     """The last values stay; the next poll after the website closed is normal."""
     async with server.website():
         await coordinator.async_refresh()
-        assert server.resets == 4
+        assert server.resets == 8
         await coordinator.async_refresh()
-        # What is left of the repeats, and then one attempt per poll.
-        assert server.resets == 4 + 3
+        assert server.resets == 8 + 8
+        with pytest.raises(aiohttp.ClientConnectionError):
+            await coordinator.async_get_weather()
+        # The repeats of this minute are used up.
+        assert server.resets == 8 + 8 + 1
         assert coordinator.last_update_success
         assert not require_value(coordinator.data)["ok"]
     assert server.take() == []
@@ -249,7 +254,7 @@ async def test_each_connection_is_closed_before_the_next_one_opens(
     server.lose_answers = True
     with pytest.raises(aiohttp.ClientConnectionError):
         await coordinator.async_get_state()
-    assert still_open == [0] * (2 + 3 + 4)
+    assert still_open == [0] * (2 + 3 + 8)
 
 
 @pytest.mark.parametrize(
@@ -266,7 +271,7 @@ async def test_operation_without_an_answer_reached_the_controller_once(
     server.lose_answers = True
     with pytest.raises(aiohttp.ClientConnectionError):
         await operation(coordinator)
-    assert server.take() == [f"{method.upper()} /{path}"]
+    assert server.take() == ["GET /ok", f"{method.upper()} /{path}"]
 
 
 async def test_read_without_an_answer_is_repeated(
@@ -275,10 +280,45 @@ async def test_read_without_an_answer_is_repeated(
     server.lose_answers = True
     with pytest.raises(aiohttp.ClientConnectionError):
         await coordinator.async_get_state()
-    assert server.take() == ["GET /state"] * 4
+    assert server.take() == ["GET /state"] * 8
 
 
-async def test_writes_are_attempted_once(
+@pytest.mark.parametrize(
+    "method,path,operation", SIDE_EFFECTS.values(), ids=SIDE_EFFECTS
+)
+async def test_operation_waits_for_the_website_and_is_sent_once(
+    server: OneConnectionServer,
+    coordinator: SunRiserCoordinator,
+    method: str,
+    path: str,
+    operation: Operation,
+) -> None:
+    async with server.website(leaves_after=5):
+        await operation(coordinator)
+    assert server.resets == 5
+    check, sent, *then = server.take()
+    assert (check, sent) == ("GET /ok", f"{method.upper()} /{path}")
+    # Some of them update the state afterwards.
+    assert set(then) <= {"GET /state", "GET /weather", "POST /"}
+
+
+async def test_nothing_of_ours_comes_between_the_check_and_the_command(
+    server: OneConnectionServer, coordinator: SunRiserCoordinator
+) -> None:
+    """The longer the gap, the more likely the website is back in it."""
+    await asyncio.gather(
+        coordinator.async_get_weather(),
+        coordinator.async_set_pwms({"1": 500}),
+        coordinator.async_get_weather(),
+        coordinator.async_reboot(),
+        coordinator.async_get_weather(),
+    )
+    sent = server.take()
+    for command in ("PUT /state", "GET /reboot"):
+        assert sent[sent.index(command) - 1] == "GET /ok"
+
+
+async def test_nothing_is_sent_while_the_website_stays(
     server: OneConnectionServer, coordinator: SunRiserCoordinator
 ) -> None:
     before = dict(coordinator.config)
@@ -293,9 +333,10 @@ async def test_writes_are_attempted_once(
             ),
             1,
         ):
-            with pytest.raises(aiohttp.ClientConnectionError):
+            with pytest.raises(retry.NotSentError):
                 await operation
-            assert server.resets == number
+            # The first one waits for all of them.
+            assert server.resets == 8 + number - 1
     assert coordinator.config == before
     await coordinator.async_refresh()
     assert not {"PUT /", "PUT /state", "GET /reboot", "DELETE /"} & set(server.take())
@@ -307,8 +348,9 @@ async def test_light_command_follows_a_check_that_waited(
     coordinator: SunRiserCoordinator,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The check rides out a busy moment for the command, which cannot repeat."""
+    """Reading the channel's settings is all the check the command needs."""
     monkeypatch.setattr(coordinator, "_COMMAND_MAX_AGE", 0)
+    monkeypatch.setattr(coordinator, "_JUST_ANSWERED", 1)
     light = entity_registry.async_get(hass).async_get_entity_id(
         "light", DOMAIN, "contention_pwm_1"
     )

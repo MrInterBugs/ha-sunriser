@@ -38,9 +38,9 @@ Configuration reads through cache publication and configuration writes share a l
 
 ## Requests
 
-All requests share one lock and use one connection each, closed before the next one opens. Reads without side effects (`GET /ok`, `/state`, `/weather`, `/firmware.mp`, `/bootload.mp`, `/log`, `/errors`, and `POST /`) are repeated up to three times, after 0.5, 1 and 2 seconds with 30% jitter, if the connection was refused or lost, or the controller answered 503. At most five repeats are made in 30 seconds over all reads. Timeouts, other HTTP errors and unusable answers are not repeated.
+All requests share one lock and use one connection each, closed before the next one opens. Reads without side effects (`GET /ok`, `/state`, `/weather`, `/firmware.mp`, `/bootload.mp`, `/log`, `/errors`, and `POST /`) are repeated up to seven times, after 0.5, 1 and then every 1.5 seconds with 30% jitter, if the connection was refused or lost, or the controller answered 503. At most 14 repeats are made in 60 seconds over all reads. Timeouts, other HTTP errors and unusable answers are not repeated.
 
-`PUT`, `DELETE`, `GET /reboot`, `GET /backup` and `GET /factorybackup` are sent once. aiohttp itself would send `GET`, `PUT` and `DELETE` a second time after a lost connection; the session prevents that.
+`PUT`, `DELETE`, `GET /reboot`, `GET /backup` and `GET /factorybackup` are sent once. On a SunRiser 10, `GET /ok` has to be answered first, unless a read was answered within the last 0.1 seconds. That check is repeated with the same waits, for about ten seconds from when the command was requested, also behind other commands. A command that follows within a second after one that waited in vain checks only once, so that a group of lights does not wait for each of them. It shares the request lock with the command, so that none of our own requests comes between the two, and commands are sent in the order in which they were requested. If the check fails, `NotSentError` is raised and nothing was sent. It is both a `HomeAssistantError` and an `aiohttp.ClientError`. aiohttp itself would send `GET`, `PUT` and `DELETE` a second time after a lost connection; the session prevents that.
 
 ## Schedule graph reads
 

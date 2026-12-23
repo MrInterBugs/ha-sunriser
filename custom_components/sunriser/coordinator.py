@@ -37,7 +37,15 @@ from .responses import (
     decode_weather,
     decode_wifi_mac,
 )
-from .retry import RetryBudget, async_retry_read, single_attempt
+from .retry import (
+    BusyError,
+    NotSentError,
+    RetryBudget,
+    async_retry_read,
+    async_send_when_free,
+    is_transient,
+    single_attempt,
+)
 
 from .const import (
     COLOR_NAMES,
@@ -133,6 +141,10 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         # The controller serves one WiFi connection at a time, so requests take
         # turns. Waiting here does not count towards a request's own timeout.
         self._request_lock = asyncio.Lock()
+        # Commands keep their order while one waits for the controller.
+        self._command_lock = asyncio.Lock()
+        # When a read was last answered, and a command last given up unsent.
+        self._last_answer = self._last_not_sent = -math.inf
         self._retry_budget = RetryBudget()
         self._last_state_refresh_succeeded = False
         self._last_successful_read: dict[str, datetime] = {}
@@ -353,7 +365,7 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
 
         Flags must be integers 0/1; most reject a MessagePack boolean with a 500.
         """
-        await self._async_send(
+        await self._async_send_once(
             "PUT",
             "/state",
             _acknowledged,
@@ -364,7 +376,7 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
     # Requests
     # ------------------------------------------------------------------
 
-    async def _async_send[T](
+    async def _async_request[T](
         self,
         method: str,
         path: str,
@@ -373,26 +385,76 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         body: bytes | None = None,
         timeout: float = 10,
     ) -> T:
-        """Send one request, once.
+        """Send one request, once. The caller holds the request lock."""
+        try:
+            async with self._get_session().request(
+                method,
+                f"{self.base_url}{path}",
+                data=body,
+                headers=None if body is None else _MSGPACK,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as response:
+                return await consume(response)
+        finally:
+            # The connection closes in the next cycle of the event loop. Let
+            # it, or the next request connects first and is turned away.
+            await asyncio.sleep(0)
 
-        Commands, writes and everything else that changes something on the
-        controller use this directly: after a lost answer nobody knows whether
-        they were carried out, so they must not be repeated.
+    async def _async_send_once[T](
+        self,
+        method: str,
+        path: str,
+        consume: Callable[[aiohttp.ClientResponse], Awaitable[T]],
+        *,
+        body: bytes | None = None,
+        timeout: float = 10,
+    ) -> T:
+        """Send a command, a write or a GET with side effects, exactly once.
+
+        After a lost answer nobody knows whether the controller carried it out,
+        so it must not be repeated. It is sent right after a read was answered
+        instead, when no other client has the connection. Reads can be repeated
+        until then; without an answer the command is not sent at all.
         """
-        async with self._request_lock:
+        now = time.monotonic()
+        # Home Assistant sends the commands of a group one after the other. When
+        # one of them has waited in vain, the next ones only check once.
+        waited_in_vain = now - self._last_not_sent < self._SAME_GROUP
+        give_up_at = now if waited_in_vain else now + self._COMMAND_PATIENCE
+
+        async def send() -> T:
+            async with self._request_lock:
+                await self._async_check_free()
+                return await self._async_request(
+                    method, path, consume, body=body, timeout=timeout
+                )
+
+        async with self._command_lock:
             try:
-                async with self._get_session().request(
-                    method,
-                    f"{self.base_url}{path}",
-                    data=body,
-                    headers=None if body is None else _MSGPACK,
-                    timeout=aiohttp.ClientTimeout(total=timeout),
-                ) as response:
-                    return await consume(response)
-            finally:
-                # The connection closes in the next cycle of the event loop. Let
-                # it, or the next request connects first and is turned away.
-                await asyncio.sleep(0)
+                return await async_send_when_free(
+                    send, lambda: time.monotonic() >= give_up_at
+                )
+            except NotSentError:
+                self._last_not_sent = time.monotonic()
+                raise
+
+    async def _async_check_free(self) -> None:
+        """Raise NotSentError unless the controller has time for a command now.
+
+        Only a SunRiser 10 can be on WiFi, where it serves one connection at a
+        time. GET /ok is its ping, which answers at once and changes nothing.
+        """
+        if (self.data or {}).get("sunriser", "10") != "10":
+            return
+        if time.monotonic() - self._last_answer < self._JUST_ANSWERED:
+            return
+        try:
+            await self._async_request("GET", "/ok", _content(bytes), timeout=5)
+        except (aiohttp.ClientError, TimeoutError) as err:
+            if isinstance(err, aiohttp.ClientError) and is_transient(err):
+                raise BusyError from err
+            if not isinstance(err, aiohttp.ClientResponseError):
+                raise NotSentError from err
 
     async def _async_read[T](
         self,
@@ -408,11 +470,16 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         Only for /ok, /state, /weather, /firmware.mp, /bootload.mp, /log, /errors
         and POST /. Other GET paths restart the controller or write to its card.
         """
-        return await async_retry_read(
-            lambda: self._async_send(method, path, consume, body=body, timeout=timeout),
-            self._retry_budget,
-            lambda: self._closed,
-        )
+
+        async def read() -> T:
+            async with self._request_lock:
+                result = await self._async_request(
+                    method, path, consume, body=body, timeout=timeout
+                )
+                self._last_answer = time.monotonic()
+                return result
+
+        return await async_retry_read(read, self._retry_budget, lambda: self._closed)
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._closed:
@@ -594,7 +661,7 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         if factory_version:
             payload["save_version"] = factory_version
         try:
-            await self._async_send(
+            await self._async_send_once(
                 "PUT",
                 "/",
                 _acknowledged,
@@ -785,14 +852,14 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
 
     async def async_reboot(self) -> None:
         """GET /reboot - initiate a device reboot."""
-        await self._async_send("GET", "/reboot", _acknowledged)
+        await self._async_send_once("GET", "/reboot", _acknowledged)
 
     async def async_get_factory_backup(self) -> bytes:
         """GET /factorybackup - download configuration preserved by a factory reset.
 
         The controller writes the file before it sends it: not repeated.
         """
-        return await self._async_send(
+        return await self._async_send_once(
             "GET", "/factorybackup", _content(bytes), timeout=30
         )
 
@@ -815,7 +882,7 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         changed.
         """
         try:
-            await self._async_send("DELETE", "/", _acknowledged)
+            await self._async_send_once("DELETE", "/", _acknowledged)
         finally:
             self._read_times.forget_all()
 
@@ -824,7 +891,9 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
 
         The controller writes the file before it sends it: not repeated.
         """
-        return await self._async_send("GET", "/backup", _content(bytes), timeout=30)
+        return await self._async_send_once(
+            "GET", "/backup", _content(bytes), timeout=30
+        )
 
     async def async_restore(self, data: bytes) -> None:
         """PUT /restore - restore device configuration from msgpack backup bytes.
@@ -832,7 +901,7 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         Since firmware 1.007 the controller restarts after applying it.
         """
         try:
-            await self._async_send(
+            await self._async_send_once(
                 "PUT", "/restore", _acknowledged, body=data, timeout=30
             )
         finally:
@@ -1018,6 +1087,12 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
     _SETTINGS_INTERVAL = 300
     _COMMAND_MAX_AGE = 60
     _PLANNING_MAX_AGE = 10
+    # Seconds a command may wait for the controller, behind other commands too;
+    # for how long after an answer nobody else can have connected; and how close
+    # together the commands of one group are.
+    _COMMAND_PATIENCE = 10
+    _JUST_ANSWERED = 0.1
+    _SAME_GROUP = 1
     _TIMER_MARGIN = 2
     # The controller's clock and ours may differ this much between two polls.
     _UPTIME_TOLERANCE = 15

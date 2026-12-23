@@ -180,6 +180,9 @@
     }
   },
   "exceptions": {
+    "not_sent": {
+      "message": "The controller is busy or cannot be reached. Nothing was sent to it."
+    },
     "channel_changed": {
       "message": "Channel {channel} was set up differently on the controller. Its entities are being updated."
     },

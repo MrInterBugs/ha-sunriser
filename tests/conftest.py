@@ -30,8 +30,8 @@ def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
 
 @pytest.fixture(autouse=True)
 def immediate_retries(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Repeat busy reads without waiting; test_retry.py covers the delays."""
-    monkeypatch.setattr("custom_components.sunriser.retry.RETRY_DELAYS", (0, 0, 0))
+    """Repeat without waiting; test_retry.py covers the delays."""
+    monkeypatch.setattr("custom_components.sunriser.retry.RETRY_DELAYS", (0,) * 7)
 
 
 ENTRY_ID = "test_entry_id"

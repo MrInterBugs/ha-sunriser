@@ -38,10 +38,12 @@ every {{ cfg.settings_interval // 60 }} minutes. To see a change at once, use th
 **Symptom:** A light, switch or setting reports a connection error now and then.
 
 A SunRiser 10 on WiFi serves one connection at a time. If its website is loading
-at that moment, the command is turned away. Home Assistant repeats reads, but
-never commands or settings, because the first one may have been carried out.
-Check the state and repeat the action. Close browser tabs with the controller's
-website that you do not need; Ethernet does not have this limit.
+at that moment, a command waits for up to about ten seconds. If the message says
+that nothing was sent, the connection stayed in use for longer; repeat the action.
+Otherwise the connection was lost after the command was sent. Home Assistant
+never sends it again by itself, because it may have been carried out: check the
+state first. Close browser tabs with the controller's website that you do not
+need; Ethernet does not have this limit.
 
 If an action reports that the channel's use changed, the channel was changed from
 a light to a switch or the reverse, or is no longer in use. Its entities are

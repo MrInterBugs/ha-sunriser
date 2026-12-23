@@ -749,7 +749,8 @@ async def test_async_check_ok_returns_false_on_error(
     coord: SunRiserCoordinator,
 ) -> None:
     with controller_http() as m:
-        m.get(f"{BASE}/ok", exception=aiohttp.ClientConnectionError("down"))
+        for _ in range(8):
+            m.get(f"{BASE}/ok", exception=aiohttp.ClientConnectionError("down"))
         result = await coord.async_check_ok()
     assert result is False
 

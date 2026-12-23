@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Aedan Lawrence <aedan@mrinterbugs.uk>
-"""Bounded retries for reads that found the controller busy.
+"""Bounded waiting for a controller that is busy with another client.
 
 A SunRiser 10 on WiFi serves one connection at a time. While its website or
 another client is connected, a further connection is refused or reset within
-milliseconds, so a short wait is usually enough.
+milliseconds. A short wait is usually enough; a page that loads for the first
+time takes the connection for six to eight seconds.
 
-Only requests that change nothing on the controller may use this module. A
-command or a configuration write whose answer was lost may have been carried
-out, so those are never sent twice.
+Only requests that change nothing on the controller are repeated. A command or a
+configuration write whose answer was lost may have been carried out, so those
+are never sent twice. They wait for an answered read instead, and then go out
+once: see SunRiserCoordinator._async_send_once().
 """
 
 from __future__ import annotations
@@ -18,17 +20,38 @@ import logging
 import random
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
 import aiohttp
+from homeassistant.exceptions import HomeAssistantError
+
+from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-# Seconds before each repeat; one read is sent at most four times. The jitter
-# keeps two clients that collided from meeting again.
-RETRY_DELAYS = (0.5, 1.0, 2.0)
+# Seconds before each repeat, together about nine: longer than a page of the
+# controller's website takes to load. The jitter keeps two clients that collided
+# from meeting again.
+RETRY_DELAYS = (0.5, 1.0, 1.5, 1.5, 1.5, 1.5, 1.5)
 _JITTER = 0.3
+
+
+class NotSentError(HomeAssistantError, aiohttp.ClientConnectionError):
+    """The controller did not answer a check, so a command was not sent at all."""
+
+    def __init__(self) -> None:
+        super().__init__(translation_domain=DOMAIN, translation_key="not_sent")
+
+
+class BusyError(NotSentError):
+    """The same, because the controller was busy: checking again may help."""
+
+
+def _pauses() -> Iterator[float]:
+    """The waits between attempts."""
+    for delay in RETRY_DELAYS:
+        yield delay * random.uniform(1 - _JITTER, 1 + _JITTER)
 
 
 def is_transient(err: aiohttp.ClientError) -> bool:
@@ -69,7 +92,7 @@ def single_attempt() -> aiohttp.TraceConfig:
 class RetryBudget:
     """Limits repeats over all reads, so that an outage cannot multiply them."""
 
-    def __init__(self, limit: int = 5, seconds: float = 30.0) -> None:
+    def __init__(self, limit: int = 14, seconds: float = 60.0) -> None:
         self._limit = limit
         self._seconds = seconds
         self._spent: deque[float] = deque()
@@ -91,15 +114,32 @@ async def async_retry_read[T](
     cancelled: Callable[[], bool] = lambda: False,
 ) -> T:
     """Send a read, and again after a short wait while the controller is busy."""
-    for delay in RETRY_DELAYS:
+    for wait in _pauses():
         try:
             return await read()
         except aiohttp.ClientError as err:
             if cancelled() or not is_transient(err) or not budget.spend():
                 raise
-            wait = delay * random.uniform(1 - _JITTER, 1 + _JITTER)
             _LOGGER.debug("Controller busy, reading again in %.1f s: %s", wait, err)
             await asyncio.sleep(wait)
             if cancelled():
                 raise
     return await read()
+
+
+async def async_send_when_free[T](
+    send: Callable[[], Awaitable[T]], give_up: Callable[[], bool]
+) -> T:
+    """Call ``send`` until it finds the controller free.
+
+    It has to raise BusyError before it sends anything. Every other outcome is
+    final, a lost connection included: the command may have been carried out.
+    """
+    for wait in _pauses():
+        try:
+            return await send()
+        except BusyError:
+            if give_up():
+                raise
+            await asyncio.sleep(wait)
+    return await send()

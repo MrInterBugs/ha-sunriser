@@ -38,9 +38,12 @@ New temperature sensors appear only after their names, units, and decimal scalin
 
 ### When the controller is busy
 
-If the website or another client is using the only connection, Home Assistant repeats a read up to three times, after about 0.5, 1 and 2 seconds. The number of repeats is limited, so a controller that is switched off is still reported as disconnected at the first failed poll and unavailable after {{ cfg.failure_grace }}.
+If the website or another client is using the only connection, Home Assistant repeats a read for up to about nine seconds, which is longer than a page of the website takes to load. The number of repeats is limited, so a controller that is switched off is still reported as disconnected at the first failed poll and unavailable after {{ cfg.failure_grace }}.
 
-Commands and changed settings are never repeated, because the controller may have carried them out even if its answer was lost. The action reports an error instead; check the state before trying again.
+Commands and changed settings are never repeated, because the controller may have carried them out even if its answer was lost. On a SunRiser 10 they wait for their turn instead: Home Assistant first asks the controller whether it has time, repeats that question for up to about ten seconds, and then sends the command once. Several commands keep their order.
+
+- "Nothing was sent to it" means that the controller stayed busy or could not be reached. You can simply try again.
+- With any other connection error the command may have been carried out. Check the state before trying again.
 
 ## Entity types
 
