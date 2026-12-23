@@ -1,10 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [2.4.0-feature-firmware-1.008-beta.4] - 2026-12-23
 
 Less traffic to the controller, and fewer failures when its website is open at
 the same time. A SunRiser 10 on WiFi serves one connection at a time, and Home
-Assistant used it for about two seconds of every minute.
+Assistant used it for about two seconds of every minute. Everything in beta 3 is
+included.
 
 ### Changed
 
