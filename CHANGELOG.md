@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- On both SunRiser boards, weather sensors now show `moon_next_check_at` when
+  the controller advertises moonlight location support. A check can leave the
+  light unchanged, even during a fade on another channel. Vendor and older
+  Rust firmware keep `moon_next_change_at`.
+
+### Upgrade
+
+- Entity IDs and `moon_active` stay the same. On capable controllers, update
+  dashboards to label the new attribute as a check. For automations that react
+  to moonlight starting or stopping, watch `moon_active` instead of the timer.
+
 ## [2.4.0-feature-firmware-1.008-beta.5] - 2026-12-23
 
 Commands and changed settings now wait, instead of failing at once, while the

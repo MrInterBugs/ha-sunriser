@@ -78,9 +78,9 @@ is unplugged. The entity recovers when the probe returns.
 Entities for a newer firmware are added on the first poll after the controller
 has been updated and restarted. They become unavailable if it is downgraded.
 
-The Rust build of 1.008 has the same features as 1.008. Firmware Version and the
-device page show `1.008-rust` for it, as the controller reports in its HTTP
-`Server` header.
+Firmware Version and the device page show `1.008-rust` when the controller
+reports that build in its HTTP `Server` header. Builds with the same version
+can use different [moonlight timers](#weather-sensors).
 
 ## Day Planner card
 
@@ -196,12 +196,28 @@ a rain front is passing. These attributes describe the plan and the current effe
 
 | Attribute | Meaning |
 |---|---|
-| `rain_active`, `clouds_active`, `thunder_active`, `moon_active` | The effect is running now |
+| `rain_active`, `clouds_active`, `thunder_active` | The effect is running now |
+| `moon_active` | The controller reports a nonzero moonlight state, including fades. The channel can still be dark |
 | `rain_next_at` | End of the current rain front, or start of the next |
-| `clouds_next_change_at`, `thunder_next_change_at`, `moon_next_change_at` | Next change of that effect |
+| `clouds_next_change_at`, `thunder_next_change_at` | Next change of that effect |
+| `moon_next_change_at` | Vendor and earlier Rust firmware only. The existing timer or `no moon tonight` for a zero tick |
+| `moon_next_check_at` | Rust firmware with moonlight location support. Next scheduled check, or `null` if no check is scheduled |
 | `rain_duration_mins` | Rain planned for the day in minutes. Firmware 1.006 reports the part not yet assigned to a front. It is not the remaining time of a front |
 | `cloud_ticks` | Clouds planned for the day in milliseconds, with the same difference on firmware 1.006 |
 | `clouds_dim`, `clouds_dim_max` | Firmware 1.008: dimming by the current cloud, now and at its darkest, in percent |
+
+The controller calculates moonlight for both the default and custom locations.
+On firmware with location support it checks every 30 seconds, or every 4 seconds
+while any moonlight program is fading. All channels share the timer. A check can leave
+the state and brightness unchanged. It predicts neither moonrise nor moonset.
+The timestamp refers to the last poll and can pass before the next one.
+Channels without moonlight have no moonlight attributes.
+
+For dashboards, display `moon_next_check_at` as **Next moonlight check** when
+available. An automation that needs the effect to start or stop should watch
+`moon_active` on the same weather sensor. The sensor can show a higher priority
+effect such as rain while moonlight is active. For actual output, use the
+channel's light entity and its `raw_value` attribute.
 
 The **Thunderstorm** switch starts a storm at once on every channel whose weather
 profile has thunder, and ends it. Its state also shows storms the controller

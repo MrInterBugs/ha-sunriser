@@ -30,6 +30,7 @@ from custom_components.sunriser.diagnostics import async_get_config_entry_diagno
 from custom_components.sunriser.responses import (
     InvalidResponse,
     decode_config,
+    decode_firmware,
     decode_state,
     decode_weather,
     decode_wifi_mac,
@@ -122,6 +123,7 @@ async def _load(
     """Set the integration up from one captured snapshot."""
     values = _config(name.split("/")[0], **config)
     snapshot = CAPTURED[name][mode]
+    http.answer_get(f"{BASE}/firmware.mp", CAPTURED[name]["firmware_info"])
     _reply(http, snapshot["state"], snapshot["weather"], values, server)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -298,11 +300,7 @@ def test_ticks_are_relative_to_the_state_read(
         (decode_state, {"timewarp_at": 10.5}),
         (decode_state, {"timewarp_at": True}),
         (decode_state, {"timewarp_at": "12:00"}),
-        (decode_wifi_mac, []),
-        (decode_wifi_mac, {"wifi_mac": "02:53:52:a0:01:00"}),
-        (decode_wifi_mac, {"wifi_mac": [1, 2, 3, 4, 5]}),
-        (decode_wifi_mac, {"wifi_mac": [1, 2, 3, 4, 5, 256]}),
-        (decode_wifi_mac, {"wifi_mac": [1, 2, 3, 4, 5, True]}),
+        (decode_firmware, []),
     ],
 )
 def test_malformed_fields_are_rejected(
@@ -369,7 +367,16 @@ def test_wifi_mac_in_captured_firmware_information(
     name: str, expected: str | None
 ) -> None:
     body = msgpack.packb(CAPTURED[name]["firmware_info"])
-    assert decode_wifi_mac(body) == expected
+    assert decode_wifi_mac(decode_firmware(body)) == expected
+
+
+@pytest.mark.parametrize(
+    "mac",
+    ["02:53:52:a0:01:00", [1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 256], [1, 2, 3, 4, 5, True]],
+)
+def test_invalid_wifi_mac(mac: Any) -> None:
+    with pytest.raises(InvalidResponse):
+        decode_wifi_mac({"wifi_mac": mac})
 
 
 # ---------------------------------------------------------------------------
@@ -412,10 +419,14 @@ async def test_entities_match_release_and_board(
             assert require_value(entity).disabled is (
                 (platform, suffix) in DISABLED_BY_DEFAULT
             )
-        # One poll is three requests on every release; nothing was added.
+        # Each captured program has a moon timer. Check its meaning only once.
         assert len(http.requests[("GET", _url("state"))]) == 1
         assert len(http.requests[("GET", _url("weather"))]) == 1
-        assert ("GET", _url("firmware.mp")) not in http.requests
+        await _poll(hass, http, mock_config_entry.runtime_data, name, "normal")
+        assert len(http.requests[("GET", _url("firmware.mp"))]) == 1
+        attrs = _state(hass, "sensor", "weather_1").attributes
+        assert "moon_next_change_at" in attrs
+        assert "moon_next_check_at" not in attrs
 
 
 @pytest.mark.parametrize("name", CAPTURED)
@@ -773,27 +784,29 @@ async def test_wifi_mac_is_read_once_while_enabled(
     unknown = {key: value for key, value in known.items() if key != "wifi_mac"}
     requests = ("GET", _url("firmware.mp"))
     with controller_http() as http:
+        # Moonlight already needs firmware information during setup. The
+        # module has not answered yet, so the next polls do not insist.
+        http.get(f"{BASE}/firmware.mp", body=msgpack.packb(unknown))
         coordinator = await _load(hass, http, mock_config_entry)
         assert _state(hass, "sensor", "wifi_mac").state == STATE_UNKNOWN
-
-        # The module has not answered yet; the next polls do not insist.
-        http.get(f"{BASE}/firmware.mp", body=msgpack.packb(unknown))
         await _poll(hass, http, coordinator, "1.008/SR10", "normal")
         await _poll(hass, http, coordinator, "1.008/SR10", "normal")
         assert len(http.requests[requests]) == 1
 
         # A failed read is retried later and does not fail the poll.
-        coordinator._wifi_mac_retry_at = None
+        for _ in range(8):
+            http.get(f"{BASE}/firmware.mp", exception=aiohttp.ClientConnectionError())
+        coordinator._firmware_retry_at = None
         await _poll(hass, http, coordinator, "1.008/SR10", "normal")
         assert len(http.requests[requests]) == 1 + 8  # with its repeats
         assert coordinator.last_update_success
 
-        coordinator._wifi_mac_retry_at = None
+        coordinator._firmware_retry_at = None
         http.get(f"{BASE}/firmware.mp", body=msgpack.packb(known))
         await _poll(hass, http, coordinator, "1.008/SR10", "normal")
         assert _state(hass, "sensor", "wifi_mac").state == "02:53:52:a0:01:00"
 
-        coordinator._wifi_mac_retry_at = None
+        coordinator._firmware_retry_at = None
         await _poll(hass, http, coordinator, "1.008/SR10", "normal")
         assert len(http.requests[requests]) == 1 + 8 + 1
 
@@ -855,6 +868,7 @@ async def test_thunderstorm_switch_needs_a_program_and_firmware(
     with controller_http() as http:
         values = _config("1.005")
         snapshot = CAPTURED["1.006/SR8"]["normal"]
+        http.answer_get(f"{BASE}/firmware.mp", CAPTURED["1.006/SR8"]["firmware_info"])
         _reply(http, snapshot["state"], snapshot["weather"], values)
         mock_config_entry.add_to_hass(hass)
         assert await hass.config_entries.async_setup(mock_config_entry.entry_id)

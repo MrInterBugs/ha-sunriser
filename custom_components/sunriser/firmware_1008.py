@@ -113,7 +113,7 @@ class SunRiser10Entity(Firmware1008Entity):
 
 
 class SunRiserWifiMacSensor(SunRiser10Entity, SensorEntity):
-    """Address of the WiFi module, read once while this entity is enabled."""
+    """Address of the WiFi module, cached from the shared firmware information."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 

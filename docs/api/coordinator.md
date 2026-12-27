@@ -10,6 +10,21 @@ Every poll performs these requests, one after another:
 2. `GET /weather` - current weather simulation state.
 3. `POST /`, only when settings are due - firmware identity, channel configuration, sensor metadata, and weather program names.
 
+The first weather reading with a moonlight timer also needs `GET /firmware.mp`.
+All channels and the optional SunRiser 10 WiFi address sensor share this read.
+The coordinator caches both positive and negative answers until a detected
+restart, firmware change, recovery from an outage or integration reload.
+It reads no coordinate settings and schedules no extra polls.
+
+Only an integer `1` at `capabilities.moon_location` selects the periodic timer.
+Missing, malformed or unknown capabilities in a firmware map keep the legacy
+behaviour. If the firmware map cannot be read, weather remains available and
+the coordinator retries after ten minutes on a normal poll. It withholds the
+moon time while the timer type is unknown or the weather read failed.
+Diagnostics show the raw weather report and `_moon_checks` in
+`coordinator_state` when a timer is present (`true` for periodic checks, `false`
+for legacy timing, `null` for an unavailable reading).
+
 The configured poll interval defaults to {{ cfg.default_scan_interval }} seconds.
 
 ## Settings

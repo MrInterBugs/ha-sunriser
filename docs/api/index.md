@@ -89,6 +89,7 @@ were not performed against the combined v2.1.0 build.
 | Rain and cloud plan | `rainmins` and `cloudticks`: the whole day since 1.007; the part not yet assigned on 1.006 |
 | Probes (all) | `GET /state`: `sensors` is absent when no probe is present; a new probe reads 0 until its first conversion, about a second |
 | Logs (1.007) | `GET /log` and `/errors` are today's, `/log/YYYYMMDD` and `/errors/YYYYMMDD` an earlier day's; 404 when there is none |
+| Moonlight timing | `GET /firmware.mp` with integer `capabilities.moon_location = 1` identifies `GET /weather` field `moon_next_state_tick` as the next check |
 | WiFi address (1.008, SunRiser 10) | `GET /firmware.mp`: `wifi_mac`, 6 bytes, once known |
 | Status LED (1.008, SunRiser 10) | Configuration booleans `updateled` and `sensors#sensor#<rom>#statusled` |
 

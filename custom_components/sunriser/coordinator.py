@@ -33,9 +33,11 @@ from . import planning, settings
 from .responses import (
     InvalidResponse,
     decode_config,
+    decode_firmware,
     decode_state,
     decode_weather,
     decode_wifi_mac,
+    has_moon_location,
 )
 from .retry import (
     BusyError,
@@ -161,11 +163,12 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         )
         self._last_known_dst: bool | None = None
 
-        # WiFi module address of a SunRiser 10. It never changes, so it is read
-        # once, and only after the optional diagnostic entity asks for it.
+        # Both values come from /firmware.mp. Only the address survives a reboot.
+        # None means we have no firmware answer yet, False a legacy timer.
+        self._moon_checks: bool | None = None
         self.wifi_mac: str | None = None
         self.wifi_mac_requested = False
-        self._wifi_mac_retry_at: datetime | None = None
+        self._firmware_retry_at: datetime | None = None
 
         self._scheduled_reboot_cancel: Callable[[], None] | None = None
         self._setup_scheduled_reboot(entry)
@@ -189,8 +192,8 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
     def firmware_version(self) -> str | None:
         """Running firmware as the controller names it, such as 1.008-rust.
 
-        Only the HTTP agent tells the Rust build of 1.008 apart. Without it, the
-        configuration's factory_version is shown.
+        Prefer the HTTP agent's build name over the configuration's
+        factory_version. Neither identifies the moonlight timer contract.
         """
         return self.reported_version or self.config.get("factory_version") or None
 
@@ -754,7 +757,9 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
             state = await _content(decode_state)(response)
             version = _server_version(response.headers.get("Server"))
             if self.reported_version not in (None, version):
-                self._read_times.forget_all()
+                self._forget_firmware()
+            elif self.reported_version != version:
+                self._forget_capabilities()
             self.reported_version = version
             return state
 
@@ -768,7 +773,8 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         assigned) or a dict with keys such as weather_program_id, clouds_state,
         cloudticks, clouds_next_state_tick, rainfront_start, rainfront_length,
         rainmins, rain_next_tick, moon_state, moon_next_state_tick. Firmware
-        1.008 adds clouds_dim and clouds_dim_max.
+        1.008 adds clouds_dim and clouds_dim_max. With moon_location version 1,
+        moon_next_state_tick schedules a check that can leave moon_state unchanged.
 
         rainfront_start is non-zero exactly while a rain front is running.
         rainmins and cloudticks are the day's budget (the whole budget since
@@ -1035,6 +1041,10 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
             # Some controllers omit their channel count from configuration; the
             # count found in their state must not be lost.
             fresh.pop("pwm_count", None)
+        if "factory_version" in fresh and fresh["factory_version"] != self.config.get(
+            "factory_version"
+        ):
+            self._forget_capabilities()
         self.config.update(fresh)
         registry = device_registry.async_get(self.hass)
         identifier = (DOMAIN, self.entry_id)
@@ -1096,7 +1106,7 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
     _TIMER_MARGIN = 2
     # The controller's clock and ours may differ this much between two polls.
     _UPTIME_TOLERANCE = 15
-    _WIFI_MAC_RETRY = timedelta(minutes=10)
+    _FIRMWARE_RETRY = timedelta(minutes=10)
     _OMITTED_STATE_KEYS = (
         "tick",
         "service_mode",
@@ -1151,7 +1161,7 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
 
         if self._consecutive_failures >= self._FAILURE_GRACE:
             _LOGGER.info("SunRiser at %s is available again", self.host)
-            self._read_times.forget_all()
+            self._forget_firmware()
         # Repairs persist across coordinator reloads; the counter does not.
         async_delete_issue(self.hass, DOMAIN, f"device_unreachable_{self.entry_id}")
         self._consecutive_failures = 0
@@ -1182,8 +1192,11 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         now = time.monotonic()
         if uptime is not None and self._last_uptime is not None:
             expected = self._last_uptime[0] + now - self._last_uptime[1]
-            if abs(uptime - expected) > self._UPTIME_TOLERANCE:
-                self._read_times.forget_all()
+            if (
+                uptime < self._last_uptime[0]
+                or abs(uptime - expected) > self._UPTIME_TOLERANCE
+            ):
+                self._forget_firmware()
         self._last_uptime = None if uptime is None else (uptime, now)
 
     def _measured_sensors(self, state: dict[str, Any]) -> dict[str, Any]:
@@ -1273,25 +1286,54 @@ class SunRiserCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         else:
             # Refresh firmware first so an upgrade cannot trigger a legacy DST write.
             await self._async_sync_dst()
-        await self._async_refresh_wifi_mac(data)
+        await self._async_refresh_firmware(data)
         return data
 
-    async def _async_refresh_wifi_mac(self, state: dict[str, Any]) -> None:
-        """Read the WiFi address once; the module reports it some time after boot."""
+    def _forget_capabilities(self) -> None:
+        self._moon_checks = None
+        self._firmware_retry_at = None
+
+    def _forget_firmware(self) -> None:
+        """A new build can report exactly the same version as its predecessor."""
+        self._read_times.forget_all()
+        self._forget_capabilities()
+
+    async def _async_refresh_firmware(self, data: dict[str, Any]) -> None:
+        """Share a single identity read across all weather channels and WiFi."""
+        moon_timer = any(
+            channel and "moon_next_state_tick" in channel for channel in data["weather"]
+        )
+        fresh_timer = moon_timer and not self._auxiliary_failures["weather"]
+        need_mac = (
+            self.wifi_mac_requested
+            and self.wifi_mac is None
+            and self._is_sunriser_10(data)
+            and self._firmware_at_least(1, 8)
+        )
+        if need_mac or (fresh_timer and self._moon_checks is None):
+            await self._async_read_firmware_info(data)
+
+        # Publish the interpretation with the reading. Never use a retained tick
+        # with a new boot's clock or a different firmware's capabilities.
+        if moon_timer:
+            data["_moon_checks"] = self._moon_checks if fresh_timer else None
+        else:
+            data.pop("_moon_checks", None)
+
+    async def _async_read_firmware_info(self, data: dict[str, Any]) -> None:
         now = dt_util.utcnow()
-        if (
-            not self.wifi_mac_requested
-            or self.wifi_mac is not None
-            or not self._is_sunriser_10(state)
-            or not self._firmware_at_least(1, 8)
-            or (self._wifi_mac_retry_at is not None and now < self._wifi_mac_retry_at)
-        ):
+        if self._firmware_retry_at is not None and now < self._firmware_retry_at:
             return
-        self._wifi_mac_retry_at = now + self._WIFI_MAC_RETRY
+        self._firmware_retry_at = now + self._FIRMWARE_RETRY
         try:
-            self.wifi_mac = decode_wifi_mac(await self.async_get_firmware())
+            info = decode_firmware(await self.async_get_firmware())
+            self._moon_checks = has_moon_location(info)
+            if self._is_sunriser_10(data) and self.wifi_mac is None:
+                self.wifi_mac = decode_wifi_mac(info)
         except _READ_ERRORS as err:
-            _LOGGER.debug("Could not read the WiFi MAC from %s: %s", self.host, err)
+            _LOGGER.debug(
+                "Could not read firmware information from %s: %s", self.host, err
+            )
 
     # ------------------------------------------------------------------
     # Convenience helpers for entities

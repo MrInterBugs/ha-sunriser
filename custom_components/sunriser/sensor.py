@@ -189,7 +189,7 @@ class SunRiserWeatherChannelSensor(
     """Weather simulation state for a single PWM channel.
 
     State describes the active effect: thunder, rain, cloudy, moon, or clear.
-    Extra attributes include the program name, activity flags, and event times.
+    Extra attributes include the program name, activity flags, and timing details.
     """
 
     _attr_has_entity_name = True
@@ -234,7 +234,6 @@ class SunRiserWeatherChannelSensor(
         "clouds_next_state_tick": ("clouds_next_change_at", "no clouds today"),
         "rain_next_tick": ("rain_next_at", "no rain today"),
         "thunder_next_state_tick": ("thunder_next_change_at", "no thunder today"),
-        "moon_next_state_tick": ("moon_next_change_at", "no moon tonight"),
     }
     # Attribute names are kept for existing automations. rain_duration_mins and
     # cloud_ticks are the day's rain (minutes) and cloud (ms) budget, not the
@@ -260,8 +259,12 @@ class SunRiserWeatherChannelSensor(
     }
 
     def _tick_to_attr(
-        self, tick_value: Any, now_tick: float, read_at: datetime, zero_label: str
-    ) -> str:
+        self,
+        tick_value: Any,
+        now_tick: float,
+        read_at: datetime,
+        zero_label: str | None,
+    ) -> str | None:
         if tick_value:
             # The millisecond counter is 32 bits wide and wraps after 49.7 days.
             ahead = (tick_value - now_tick + 2**31) % 2**32 - 2**31
@@ -285,7 +288,22 @@ class SunRiserWeatherChannelSensor(
         for k, v in ch.items():
             if k in self._EXCLUDE_FIELDS:
                 continue
-            if k in self._TICK_FIELDS:
+            if k == "moon_next_state_tick":
+                # A check may leave every channel unchanged. Zero means no
+                # scheduled check, even when the moon is already up.
+                checks = state.get("_moon_checks", False)
+                if checks is True:
+                    result["moon_next_check_at"] = (
+                        self._tick_to_attr(v, now_tick, read_at, None)
+                        if state.get("tick") is not None
+                        or state.get("uptime") is not None
+                        else None
+                    )
+                elif checks is False:
+                    result["moon_next_change_at"] = self._tick_to_attr(
+                        v, now_tick, read_at, "no moon tonight"
+                    )
+            elif k in self._TICK_FIELDS:
                 attr_name, zero_label = self._TICK_FIELDS[k]
                 result[attr_name] = self._tick_to_attr(v, now_tick, read_at, zero_label)
             else:

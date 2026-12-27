@@ -107,6 +107,7 @@ class Simulator:
     base: str
     entry: MockConfigEntry
     coordinator: SunRiserCoordinator
+    moon_checks: bool
 
     async def poll(self) -> None:
         await self.coordinator.async_refresh()
@@ -199,6 +200,8 @@ async def simulator(
     # Check that the simulator is what the caller says it is.
     info = await _get(base, "firmware.mp")
     assert (info["version"], info["sunriser"]) == (firmware, f"SunRiser{board[2:]}")
+    firmware = firmware.removesuffix("-rust")
+    moon_location = info.get("capabilities", {}).get("moon_location")
 
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -234,11 +237,38 @@ async def simulator(
         base,
         entry,
         entry.runtime_data,
+        type(moon_location) is int and moon_location == 1,
     )
     yield controller
     await _put(base, "state", {"timewarp": 0, "service_mode": 0, "thunder": 0})
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+async def test_moon_timer_matches_firmware(simulator: Simulator) -> None:
+    """The same release string can describe either timer contract."""
+    attrs = simulator.state("sensor", "weather_1").attributes
+    data = require_value(simulator.coordinator.data)
+    channel = data["weather"][0]
+    assert attrs["moon_active"] is bool(channel["moon_state"])
+    assert "moon_next_state_tick" not in attrs
+    tick = channel["moon_next_state_tick"]
+    if simulator.moon_checks:
+        assert "moon_next_change_at" not in attrs
+        value = attrs["moon_next_check_at"]
+        if not tick:
+            assert value is None
+            return
+    else:
+        assert "moon_next_check_at" not in attrs
+        value = attrs["moon_next_change_at"]
+        if not tick:
+            assert value == "no moon tonight"
+            return
+    delta = (datetime.fromisoformat(value) - data["_state_received_at"]).total_seconds()
+    # The simulator can be left running across the millisecond counter wrap.
+    difference = (tick - data["tick"] - delta * 1000) % 2**32
+    assert min(difference, 2**32 - difference) <= 500
 
 
 async def test_weather_without_and_with_rain(simulator: Simulator) -> None:
@@ -346,7 +376,7 @@ async def test_lighting_preview(simulator: Simulator) -> None:
 
 
 async def test_firmware_version_names_the_running_build(simulator: Simulator) -> None:
-    """The Rust build of 1.008 tells itself apart only in its Server header."""
+    """The firmware sensor uses the build name from the Server header."""
     server = ""
     for attempt in range(3):
         try:

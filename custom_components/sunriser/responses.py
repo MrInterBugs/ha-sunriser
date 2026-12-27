@@ -220,9 +220,23 @@ def decode_weather(body: bytes) -> list[dict[str, Any] | None]:
     return cast(list[dict[str, Any] | None], weather)
 
 
-def decode_wifi_mac(body: bytes) -> str | None:
+def decode_firmware(body: bytes) -> dict[str, Any]:
+    """Read the identity map shared by weather and WiFi diagnostics."""
+    return _mapping(_decode(body), "firmware information")
+
+
+def has_moon_location(info: dict[str, Any]) -> bool:
+    """Only protocol version 1 gives moon_next_state_tick its check semantics."""
+    capabilities = info.get("capabilities")
+    if not _is_mapping(capabilities):
+        return False
+    version = capabilities.get("moon_location")
+    return type(version) is int and version == 1
+
+
+def decode_wifi_mac(info: dict[str, Any]) -> str | None:
     """The WiFi module's address from /firmware.mp, absent until it is known."""
-    mac = _mapping(_decode(body), "firmware information").get("wifi_mac")
+    mac = info.get("wifi_mac")
     if mac is None:
         return None
     if (
