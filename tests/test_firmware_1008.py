@@ -7,7 +7,7 @@ is evidence from a physical controller.
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1130,26 +1130,34 @@ async def test_switching_between_the_c_and_rust_builds(
 # ---------------------------------------------------------------------------
 
 
-async def test_dropped_configuration_read_is_repeated(
+@pytest.fixture
+async def direct_coordinator(
     hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> AsyncIterator[SunRiserCoordinator]:
+    """Exercise the real coordinator methods without loading a config entry."""
+    coordinator = SunRiserCoordinator(hass, mock_config_entry)
+    yield coordinator
+    await coordinator.async_close()
+
+
+async def test_dropped_configuration_read_is_repeated(
+    direct_coordinator: SunRiserCoordinator,
 ) -> None:
     """Firmware 1.006 drops a new connection while the last one is closing."""
-    coordinator = SunRiserCoordinator(hass, mock_config_entry)
     with controller_http() as http:
         http.post(f"{BASE}/", exception=aiohttp.ServerDisconnectedError())
         http.post(f"{BASE}/", body=msgpack.packb({"name": "Tank"}))
-        assert await coordinator.async_get_config(["name"]) == {"name": "Tank"}
+        assert await direct_coordinator.async_get_config(["name"]) == {"name": "Tank"}
 
 
 async def test_dropped_write_is_not_repeated(
-    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+    direct_coordinator: SunRiserCoordinator,
 ) -> None:
-    coordinator = SunRiserCoordinator(hass, mock_config_entry)
     with controller_http() as http:
         http.put(f"{BASE}/", exception=aiohttp.ServerDisconnectedError())
         http.put(f"{BASE}/", status=200)
         with pytest.raises(aiohttp.ServerDisconnectedError):
-            await coordinator.async_set_config({"name": "Tank"})
+            await direct_coordinator.async_set_config({"name": "Tank"})
         assert len(http.requests[("PUT", _url(""))]) == 1
 
 
@@ -1177,12 +1185,10 @@ NO_PROBE: dict[str, int | None] = {}
     ],
 )
 async def test_zero_before_the_first_conversion_is_not_a_temperature(
-    hass: HomeAssistant,
-    mock_config_entry: MockConfigEntry,
+    direct_coordinator: SunRiserCoordinator,
     polls: list[tuple[int, dict[str, int | None]]],
     expected: list[int | None],
 ) -> None:
-    coordinator = SunRiserCoordinator(hass, mock_config_entry)
     config = _config(
         "1.008",
         **{f"sensors#sensor#p#{key}": None for key in ("name", "unit", "unitcomma")},
@@ -1199,7 +1205,7 @@ async def test_zero_before_the_first_conversion_is_not_a_temperature(
         }
         with controller_http() as http:
             _reply(http, state, [], config)
-            await coordinator.async_refresh()
-        assert coordinator.last_update_success
-        readings.append(coordinator.sensor_value("p"))
+            await direct_coordinator.async_refresh()
+        assert direct_coordinator.last_update_success
+        readings.append(direct_coordinator.sensor_value("p"))
     assert readings == expected

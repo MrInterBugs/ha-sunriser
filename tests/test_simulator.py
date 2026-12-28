@@ -7,7 +7,7 @@ machine, as ``<firmware>/<board>=<port>`` separated by commas:
     SUNRISER_SIMULATORS=1.008/SR8=8080,1.008/SR10=8081 \
         .venv/bin/pytest tests/test_simulator.py -v
 
-The tests write configuration, change outputs and restart the simulator, so use
+The tests change the clock, configuration and outputs and restart the simulator. Use
 simulators started for this purpose on their own SD card images. Only 127.0.0.1
 is contacted; there is no option for another host. A pass is evidence from the
 firmware built for the host, not from a physical controller.
@@ -269,6 +269,109 @@ async def test_moon_timer_matches_firmware(simulator: Simulator) -> None:
     # The simulator can be left running across the millisecond counter wrap.
     difference = (tick - data["tick"] - delta * 1000) % 2**32
     assert min(difference, 2**32 - difference) <= 500
+
+
+async def test_disabled_moonlight_omits_timer(simulator: Simulator) -> None:
+    await _put(simulator.base, "", {"weather#setup#1#moon#activated": False})
+    await simulator.eventually(
+        lambda: "moon_state"
+        not in require_value(simulator.coordinator.data)["weather"][0],
+        10,
+    )
+    attrs = simulator.state("sensor", "weather_1").attributes
+    assert attrs["weather_program_id"] == 1
+    assert (
+        not {"moon_active", "moon_next_check_at", "moon_next_change_at"} & attrs.keys()
+    )
+
+
+async def test_periodic_moonlight(simulator: Simulator) -> None:
+    """Observe the controller across a rise and at both poles on a private card."""
+    if not simulator.moon_checks:
+        pytest.skip("This controller has the legacy moonlight timer")
+
+    def snapshot() -> dict[str, Any]:
+        return require_value(simulator.coordinator.data)
+
+    def channel() -> dict[str, Any]:
+        return snapshot()["weather"][0]
+
+    def check_time() -> int:
+        attrs = simulator.state("sensor", "weather_1").attributes
+        assert "moon_next_change_at" not in attrs
+        assert attrs["moon_active"] is bool(channel()["moon_state"])
+        check = datetime.fromisoformat(attrs["moon_next_check_at"])
+        seconds = (check - snapshot()["_state_received_at"]).total_seconds()
+        tick: int = channel()["moon_next_state_tick"]
+        difference = (tick - snapshot()["tick"] - seconds * 1000) % 2**32
+        assert min(difference, 2**32 - difference) <= 500
+        return tick
+
+    # These are direct simulator fixtures, never settings sent by the integration.
+    # Run a single moon program against a zero planner to observe its actual PWM.
+    original = await simulator.read_config("moon_location")
+    original_time = (await _get(simulator.base, "state"))["time"]
+    try:
+        # Astronomy Engine reference rise at the default location, 2026-01-01.
+        # Start shortly before it so the firmware performs the fade itself.
+        await _put(simulator.base, "state", {"time": 1767272450 - 20})
+        await _put(
+            simulator.base,
+            "",
+            {
+                "dayplanner#marker#1": [0, 0, 1439, 0],
+                "weather#setup#1#clouds#activated": False,
+                "weather#setup#1#rain#activated": False,
+                "weather#setup#1#thunder#activated": False,
+                "weather#setup#1#moon#maximum": 80,
+                "moon_location": [],
+            },
+        )
+        await simulator.eventually(
+            lambda: "clouds_state" not in channel()
+            and channel().get("moon_state") == 0
+            and simulator.coordinator.pwm_value(1) == 0,
+            10,
+        )
+        rest = check_time()
+        assert 20_000 < (rest - snapshot()["tick"]) % 2**32 <= 30_100
+        await simulator.eventually(lambda: channel().get("moon_state") == 1, 70)
+        first = check_time()
+        before = simulator.coordinator.pwm_value(1)
+        await simulator.eventually(
+            lambda: channel()["moon_next_state_tick"] != first, 8
+        )
+        assert 4000 <= (check_time() - first) % 2**32 < 4500
+        assert simulator.coordinator.pwm_value(1) > before
+
+        # On 2026-07-01 the Moon is up at the South Pole and down at the North.
+        await _put(simulator.base, "state", {"time": 1782864000})
+        for latitude, phase in [(-90_000_000, 2), (90_000_000, 0)]:
+            await _put(simulator.base, "", {"moon_location": [latitude, 0]})
+            await simulator.eventually(
+                lambda: channel().get("moon_state") == phase
+                and bool(simulator.coordinator.pwm_value(1)) is bool(phase),
+                10,
+            )
+            assert (await simulator.read_config("moon_location"))["moon_location"] == [
+                latitude,
+                0,
+            ]
+            rest = check_time()
+            level = simulator.coordinator.pwm_value(1)
+            await simulator.eventually(
+                lambda: channel()["moon_next_state_tick"] != rest, 35
+            )
+            assert 30_000 <= (check_time() - rest) % 2**32 < 30_500
+            assert channel()["moon_state"] == phase
+            assert simulator.coordinator.pwm_value(1) == level
+    finally:
+        await _put(simulator.base, "state", {"time": original_time})
+        await _put(
+            simulator.base,
+            "",
+            {**CONFIG, "moon_location": original["moon_location"] or []},
+        )
 
 
 async def test_weather_without_and_with_rain(simulator: Simulator) -> None:
