@@ -282,7 +282,14 @@ def test_weather_channel_value_thunder(coordinator: SunRiserCoordinator) -> None
 def test_weather_channel_value_rain(coordinator: SunRiserCoordinator) -> None:
     coordinator.data = {
         **FAKE_STATE,
-        "weather": [{"weather_program_id": 1, "rainmins": 15, "clouds_state": 0}],
+        "weather": [
+            {
+                "weather_program_id": 1,
+                "rainmins": 15,
+                "rainfront_start": 1797850840,
+                "clouds_state": 0,
+            }
+        ],
     }
     sensor = _make_weather_channel_sensor(coordinator, channel=1)
     assert sensor.native_value == "rain"

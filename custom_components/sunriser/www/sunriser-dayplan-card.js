@@ -258,6 +258,10 @@ class SunRiserDayplanCard extends LitElement {
     this._initialized = false;
     this._refreshTimer = null;
     this._fetchId = 0;
+    this._overdue = false;
+    this._onVisibilityChange = () => {
+      if (this._overdue) this._refresh();
+    };
   }
 
   setConfig(config) {
@@ -285,6 +289,7 @@ class SunRiserDayplanCard extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
+    document.addEventListener("visibilitychange", this._onVisibilityChange);
     this._startRefreshTimer();
     if (this._hass && !this._initialized) {
       this._initialized = true;
@@ -296,11 +301,20 @@ class SunRiserDayplanCard extends LitElement {
     clearInterval(this._refreshTimer);
     const seconds = Number(this._config?.refresh_interval ?? 300);
     const interval = Number.isFinite(seconds) && seconds >= 1 ? seconds : 300;
-    this._refreshTimer = setInterval(() => this._fetch(), interval * 1000);
+    this._refreshTimer = setInterval(() => this._refresh(), interval * 1000);
+  }
+
+  // Each refresh occupies the controller's only WiFi connection. A dashboard
+  // that nobody can see waits, and catches up as soon as it is shown.
+  _refresh() {
+    this._overdue = document.hidden;
+    if (!this._overdue) this._fetch();
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
+    document.removeEventListener("visibilitychange", this._onVisibilityChange);
+    this._overdue = false;
     clearInterval(this._refreshTimer);
     this._refreshTimer = null;
     this._fetchId++;

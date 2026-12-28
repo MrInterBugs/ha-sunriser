@@ -4,7 +4,7 @@
 
 - Home Assistant 2026.11 or newer, which includes the Marketplace
 - SunRiser 8 or 10 reachable from Home Assistant on your local network
-- Controller firmware 1.006 for the current release; compatibility with older firmware is unverified.
+- Controller firmware 1.006, 1.007 or 1.008; compatibility with older firmware is unverified. Newer features appear only when the firmware has them; see [firmware versions](configuration.md#firmware-versions).
 
 ## Install from the Marketplace
 

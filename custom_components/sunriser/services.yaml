@@ -41,7 +41,8 @@ get_errors:
   name: Get Error Log
   description: >
     Retrieve the device error log. Returns a dict with a "content" key
-    containing the raw log text.
+    containing the raw log text, empty when there is none. Firmware 1.007 and
+    later keep one log per day and return today's.
   fields:
     device_id:
       name: Controller
@@ -49,12 +50,22 @@ get_errors:
       selector:
         device:
           integration: sunriser
+    date:
+      name: Date
+      description: >
+        Day to read, in the controller's local time. Today when omitted.
+        Requires firmware 1.007 or later.
+      required: false
+      example: "2026-12-20"
+      selector:
+        date: {}
 
 get_log:
   name: Get Diagnostic Log
   description: >
     Retrieve the device diagnostic log. Returns a dict with a "content" key
-    containing the raw log text.
+    containing the raw log text, empty when there is none. Firmware 1.007 and
+    later keep one log per day and return today's.
   fields:
     device_id:
       name: Controller
@@ -62,6 +73,15 @@ get_log:
       selector:
         device:
           integration: sunriser
+    date:
+      name: Date
+      description: >
+        Day to read, in the controller's local time. Today when omitted.
+        Requires firmware 1.007 or later.
+      required: false
+      example: "2026-12-20"
+      selector:
+        date: {}
 
 get_dayplanner_schedule:
   name: Get Day Planner Schedule
@@ -254,6 +274,44 @@ factory_reset:
       example: true
       selector:
         boolean: {}
+
+start_lighting_preview:
+  name: Start Lighting Preview
+  description: >
+    Show the lights as the day and week planners would set them at a given time
+    of today. The controller ends the preview by itself after 10 minutes; calling
+    this action again changes the time and restarts the 10 minutes. Nothing is
+    saved. It replaces a running time-lapse. Requires firmware 1.008 or later.
+  fields:
+    device_id:
+      name: Controller
+      description: SunRiser controller. Required when more than one controller is loaded.
+      selector:
+        device:
+          integration: sunriser
+    time:
+      name: Time
+      description: >
+        Time of day to show, 00:00 to 23:59, in the controller's local time.
+        Seconds are ignored.
+      required: true
+      example: "18:30"
+      selector:
+        time: {}
+
+cancel_lighting_preview:
+  name: Cancel Lighting Preview
+  description: >
+    End a running lighting preview and return to the normal schedule. Does
+    nothing when no preview is running, and leaves a time-lapse running. Requires
+    firmware 1.008 or later.
+  fields:
+    device_id:
+      name: Controller
+      description: SunRiser controller. Required when more than one controller is loaded.
+      selector:
+        device:
+          integration: sunriser
 
 get_planning:
   name: Get Planning Snapshot

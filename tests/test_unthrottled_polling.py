@@ -1,4 +1,4 @@
-"""Behavioral coverage for the firmware 1.006 request simplification."""
+"""What a poll reads, and how reads and writes of the configuration interact."""
 
 import asyncio
 from typing import Any
@@ -86,7 +86,7 @@ async def test_large_config_read_is_one_http_request(
         await coordinator.async_close()
 
 
-async def test_each_poll_updates_state_weather_and_config(
+async def test_each_poll_updates_state_and_weather(
     coordinator: SunRiserCoordinator,
 ) -> None:
     coordinator.async_get_state = AsyncMock(
@@ -110,7 +110,12 @@ async def test_each_poll_updates_state_weather_and_config(
         assert coordinator.weather_program_name(7) == "Summer"
     assert as_async_mock(coordinator.async_get_state).await_count == 3
     assert as_async_mock(coordinator.async_get_weather).await_count == 3
-    assert as_async_mock(coordinator.async_get_config).await_count == 3
+    # Channel 3 was put into use, which brings up its other settings. After that
+    # the settings are known, and tests/test_settings.py covers when they expire.
+    reads = as_async_mock(coordinator.async_get_config).await_args_list
+    assert len(reads) == 2
+    assert "pwm#3#color" in reads[0].args[0] and "pwm#3#onoff" not in reads[0].args[0]
+    assert "pwm#3#onoff" in reads[1].args[0] and "pwm#1#onoff" not in reads[1].args[0]
 
 
 async def test_failed_state_does_not_make_auxiliary_requests(

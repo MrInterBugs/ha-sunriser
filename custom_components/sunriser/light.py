@@ -86,6 +86,7 @@ class SunRiserLight(CoordinatorEntity[SunRiserCoordinator], LightEntity):
         return {"raw_value": self.coordinator.pwm_value(self._pwm_num)}
 
     async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_confirm_channel(self._pwm_num, onoff=False)
         brightness: int = cast(int, kwargs.get(ATTR_BRIGHTNESS, 255))
         device_value = percent_to_command(
             brightness_to_percent(brightness),
@@ -93,8 +94,9 @@ class SunRiserLight(CoordinatorEntity[SunRiserCoordinator], LightEntity):
             fixed=self.coordinator.pwm_manager(self._pwm_num) == MANAGER_FIXED,
         )
         await self.coordinator.async_set_pwms({str(self._pwm_num): device_value})
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_request_refresh(with_settings=False)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_confirm_channel(self._pwm_num, onoff=False)
         await self.coordinator.async_set_pwms({str(self._pwm_num): 0})
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_request_refresh(with_settings=False)

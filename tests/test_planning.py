@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import msgpack
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import Entity
@@ -66,6 +67,7 @@ async def controller(
 
 async def test_snapshot_uses_weekly_program_and_fallback(
     controller: tuple[SunRiserCoordinator, dict[str, Any]],
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     coord, config = controller
     snapshot = await coord.async_get_planning()
@@ -75,12 +77,15 @@ async def test_snapshot_uses_weekly_program_and_fallback(
     assert weekly["program_name"] == "Weekday"
     assert weekly["markers"][1]["percent"] == 80
     config["weekplanner#programs#4"][4] = 2
+    freezer.tick(10)
     snapshot = await coord.async_get_planning()
     assert snapshot["channels"][-1]["program_name"] == "Weekend"
     config["tz"] = "invalid"
+    freezer.tick(10)
     assert (await coord.async_get_planning())["channels"][-1]["markers"] == []
     config["tz"] = "Europe/Berlin"
     config["programs#web"] = None
+    freezer.tick(10)
     with controller_http() as http:
         snapshot = await coord.async_get_planning()
         assert snapshot["channels"][-1]["markers"] == []

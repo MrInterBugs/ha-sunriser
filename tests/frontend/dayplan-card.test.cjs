@@ -8,6 +8,13 @@ function loadCard() {
   let Card;
   const timers = new Map();
   let nextTimer = 0;
+  const page = {
+    hidden: false,
+    listeners: new Set(),
+    addEventListener(type, listener) { if (type === 'visibilitychange') this.listeners.add(listener); },
+    removeEventListener(type, listener) { this.listeners.delete(listener); },
+    show(visible) { this.hidden = !visible; for (const listener of this.listeners) listener(); },
+  };
   const context = {
     LitElement: class {
       constructor() { this.isConnected = false; }
@@ -17,7 +24,7 @@ function loadCard() {
     },
     html: () => '', css: () => '', unsafeSVG: value => value,
     customElements: { define(name, element) { Card = element; } },
-    window: { dispatchEvent() {} }, Event: class {},
+    window: { dispatchEvent() {} }, Event: class {}, document: page,
     console: { error() {} },
     setInterval(fn, delay) { timers.set(++nextTimer, { fn, delay }); return nextTimer; },
     clearInterval(id) { timers.delete(id); },
@@ -25,7 +32,7 @@ function loadCard() {
   const source = fs.readFileSync(path.join(__dirname, '../../custom_components/sunriser/www/sunriser-dayplan-card.js'), 'utf8')
     .replace(/^import .*;$/gm, '');
   vm.runInNewContext(source, context);
-  return { card: new Card(), timers };
+  return { card: new Card(), timers, page };
 }
 const response = name => ({ response: { channels: Array.from({ length: 4 }, (_, i) => ({ pwm: i + 1, name, manager: 1, markers: [{ time: '12:00', percent: 50 }] })), weekday: 4 } });
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
@@ -98,6 +105,32 @@ test('invalid intervals cannot create a tight refresh loop', () => {
     card.connectedCallback();
     assert.equal([...timers.values()][0].delay, 300000);
   }
+});
+
+test('a hidden dashboard does not refresh until it is shown', async () => {
+  const { card, timers, page } = loadCard();
+  let count = 0;
+  card.connectedCallback();
+  card.hass = { connection: { sendMessagePromise() { count++; return Promise.resolve(response('current')); } } };
+  await flush();
+  assert.equal(count, 1);
+  const tick = async () => { for (const timer of [...timers.values()]) timer.fn(); await flush(); };
+  page.show(false);
+  await tick();
+  await tick();
+  assert.equal(count, 1);
+  page.show(true);
+  await flush();
+  assert.equal(count, 2);
+  // Nothing is overdue now, so switching tabs costs nothing.
+  page.show(false);
+  page.show(true);
+  await flush();
+  assert.equal(count, 2);
+  await tick();
+  assert.equal(count, 3);
+  card.disconnectedCallback();
+  assert.equal(page.listeners.size, 0);
 });
 
 test('reconnecting refreshes immediately', async () => {

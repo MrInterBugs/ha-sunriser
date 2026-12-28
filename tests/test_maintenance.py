@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import aiohttp
 import msgpack
@@ -48,6 +48,7 @@ async def device(
     coord.config = {**FAKE_CONFIG, **FIXTURE["config"]}
     coord.data = dict(FIXTURE["states"]["normal"])
     coord.async_request_refresh = AsyncMock()
+    coord.async_confirm_channel = AsyncMock()
     try:
         yield coord
     finally:
@@ -229,6 +230,9 @@ async def test_channel_switch_values(
     key = f"pwm#2#{'nomaint' if exclusion else 'service'}"
     device.async_set_config = AsyncMock(side_effect=device.update_config_cache)
     await switch.async_turn_on()
+    # The exclusion is the same for lights and switches.
+    confirm = as_async_mock(device.async_confirm_channel)
+    assert confirm.await_args_list == [call(2, onoff=None if exclusion else True)]
     assert switch.is_on
     assert device.config[key] == on and type(device.config[key]) is type(on)
     await switch.async_turn_off()
@@ -297,8 +301,10 @@ async def test_new_metadata_shares_bulk_read(device: SunRiserCoordinator) -> Non
     keys = calls[0].args[0]
     assert "service_timeout" in keys and "service_value" in keys
     assert all(
-        f"pwm#{i}#service" in keys and f"pwm#{i}#nomaint" in keys for i in range(1, 5)
+        f"pwm#{i}#service" in keys and f"pwm#{i}#nomaint" in keys for i in (1, 2, 4)
     )
+    # Nothing but the color says whether an unused channel is still unused.
+    assert [key for key in keys if key.startswith("pwm#3#")] == ["pwm#3#color"]
     assert "pwm#5#service" not in keys
 
 
