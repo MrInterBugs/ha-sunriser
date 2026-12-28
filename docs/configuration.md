@@ -211,7 +211,9 @@ On firmware with location support it checks every 30 seconds, or every 4 seconds
 while any moonlight program is fading. All channels share the timer. A check can leave
 the state and brightness unchanged. It predicts neither moonrise nor moonset.
 The timestamp refers to the last poll and can pass before the next one.
-Channels without moonlight have no moonlight attributes.
+Channels without moonlight have no moonlight attributes. If Home Assistant
+cannot read the firmware identity, it omits the time until a normal poll
+can confirm which timer the controller uses.
 
 For dashboards, display `moon_next_check_at` as **Next moonlight check** when
 available. An automation that needs the effect to start or stop should watch

@@ -1,6 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## [2.4.0-feature-firmware-1.008-beta.6] - 2026-12-28
+
+Beta 6 includes beta 5. It distinguishes a scheduled moonlight check from a
+change in the light, including at the controller's default location.
 
 ### Changed
 
@@ -8,12 +11,17 @@
   the controller advertises moonlight location support. A check can leave the
   light unchanged, even during a fade on another channel. Vendor and older
   Rust firmware keep `moon_next_change_at`.
+- All channels share a cached firmware check with the optional WiFi MAC
+  sensor. Home Assistant checks again after a detected restart or firmware
+  change. The polling interval stays the same.
 
 ### Upgrade
 
 - Entity IDs and `moon_active` stay the same. On capable controllers, update
   dashboards to label the new attribute as a check. For automations that react
   to moonlight starting or stopping, watch `moon_active` instead of the timer.
+  For actual brightness, use the light's `raw_value`. You can keep your
+  existing integration entry and location settings.
 
 ## [2.4.0-feature-firmware-1.008-beta.5] - 2026-12-23
 

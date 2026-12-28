@@ -20,6 +20,8 @@ The current release targets **controller firmware 1.006 to 1.008**; compatibilit
 - On firmware 1.008, preview the lighting of any time of day, and see when the controller has found a firmware update.
 - View the operating mode and optionally enable Maintenance Ends At. Maintenance configuration entities and the end-time sensor are disabled by default; enable them from the device's entity settings.
 
+On Rust firmware with moonlight location support, the [weather sensor](docs/configuration.md#weather-sensors) shows `moon_next_check_at` even at the default location. A check can leave the light unchanged. Vendor and older Rust firmware keep `moon_next_change_at`. Use `moon_active` for automations that follow the effect starting or stopping.
+
 See the [configuration guide](https://mrinterbugs.github.io/ha-sunriser/configuration/) for weather-profile selectors and the read-only daily/weekly schedule graph.
 
 See the [maintenance guide](https://mrinterbugs.github.io/ha-sunriser/configuration/#maintenance-and-blackout-firmware-1006) for details. Channels excluded from maintenance/blackout continue normal operation.
